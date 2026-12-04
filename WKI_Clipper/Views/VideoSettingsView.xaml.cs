@@ -213,17 +213,17 @@ public partial class VideoSettingsView : UserControl
             Foreground = (Brush)FindResource("TextBrush"),
             Margin = new Thickness(0, 0, 0, 8)
         };
-        bufferEnabled.Checked += (_, _) =>
+        bufferEnabled.Checked += async (_, _) =>
         {
             host.Settings.Current.ReplayBuffer.Enabled = true;
             host.Settings.Save();
-            if (!host.ReplayBuffer.IsRunning) host.ReplayBuffer.Start();
+            await host.StartReplayBufferAsync();
         };
         bufferEnabled.Unchecked += (_, _) =>
         {
             host.Settings.Current.ReplayBuffer.Enabled = false;
             host.Settings.Save();
-            _ = host.ReplayBuffer.StopAsync();
+            _ = host.StopReplayBufferAsync();
         };
         BufferRows.Children.Add(bufferEnabled);
 
@@ -314,22 +314,22 @@ public partial class VideoSettingsView : UserControl
                 _ => ""
             };
             _bufferHint.Text = f.Known
-                ? L.T($"Bestimmt, wie viel F9 speichert. Zwischenspeicher: Festplatte (versteckter Buffer-Ordner), ca. {DiskPlan.FormatBytes(f.RequiredBytes)} fest belegt, wird laufend überschrieben ({f.Drive} frei: {DiskPlan.FormatBytes(f.FreeBytes)}).{why}",
-                      $"Determines how much F9 saves. Buffer storage: disk (hidden buffer folder), about {DiskPlan.FormatBytes(f.RequiredBytes)} reserved, overwritten continuously ({f.Drive} free: {DiskPlan.FormatBytes(f.FreeBytes)}).{why}")
-                : L.T($"Bestimmt, wie viel F9 speichert. Zwischenspeicher: Festplatte (versteckter Buffer-Ordner), ca. {DiskPlan.FormatBytes(f.RequiredBytes)} fest belegt, wird laufend überschrieben.{why}",
-                      $"Determines how much F9 saves. Buffer storage: disk (hidden buffer folder), about {DiskPlan.FormatBytes(f.RequiredBytes)} reserved, overwritten continuously.{why}");
+                ? L.T($"Festplattenpuffer: ca. {DiskPlan.FormatBytes(f.RequiredBytes)} für den gewählten Rückblick. {f.Drive} frei: {DiskPlan.FormatBytes(f.FreeBytes)}.{why}",
+                      $"Disk buffer: about {DiskPlan.FormatBytes(f.RequiredBytes)} for the selected lookback. {f.Drive} free: {DiskPlan.FormatBytes(f.FreeBytes)}.{why}")
+                : L.T("Der freie Speicher oder die Puffergröße konnten nicht ermittelt werden. Wähle einen lokalen Pufferordner oder den RAM-Puffer.",
+                      "Free space or cache size could not be measured. Choose a local buffer folder or the RAM buffer.") + why;
 
             var d = f.Decision;
             if (f.Known && d.CannotStart)
             {
-                _bufferDiskWarn.Text = L.T($"Zu wenig Platz auf {f.Drive} — der Buffer kann so nicht starten. Buffer-Ordner unter Einstellungen → Pfade auf ein größeres Laufwerk legen.",
-                                           $"Not enough space on {f.Drive} — the buffer cannot start like this. Move the buffer folder to a bigger drive under Settings → Paths.");
+                _bufferDiskWarn.Text = L.T($"Cachelimit oder freie Speicherreserve auf {f.Drive} reichen nicht aus. Prüfe die Grenzen oder wähle unter Einstellungen → Pfade einen anderen Buffer-Ordner.",
+                                           $"The cache limit or free-space reserve on {f.Drive} is too small. Check the limits or select another buffer folder under Settings → Paths.");
                 _bufferDiskWarn.Visibility = Visibility.Visible;
             }
             else if (f.Known && d.Shortened)
             {
-                _bufferDiskWarn.Text = L.T($"Zu wenig Platz — der Buffer läuft nur mit {DurationText.Format(d.EffectiveSeconds)}. Buffer-Ordner unter Einstellungen → Pfade auf ein größeres Laufwerk legen.",
-                                           $"Not enough space — the buffer only runs with {DurationText.Format(d.EffectiveSeconds)}. Move the buffer folder to a bigger drive under Settings → Paths.");
+                _bufferDiskWarn.Text = L.T($"Cachelimit oder freie Speicherreserve begrenzen den Rückblick auf {DurationText.Format(d.EffectiveSeconds)}.",
+                                           $"The cache limit or free-space reserve restricts lookback to {DurationText.Format(d.EffectiveSeconds)}.");
                 _bufferDiskWarn.Visibility = Visibility.Visible;
             }
             else _bufferDiskWarn.Visibility = Visibility.Collapsed;
@@ -397,13 +397,40 @@ public partial class VideoSettingsView : UserControl
         };
         BufferRows.Children.Add(LabeledRow(L.T("Zwischenspeicher", "Buffer storage"), storageBox, new TextBlock
         {
-            Text = L.T("RAM: der Rückblick liegt nur im Arbeitsspeicher — keine Dateien, nichts im Explorer. Festplatte: für lange Rückblicke (bis 30 min); die Dateien liegen versteckt im Buffer-Ordner und werden laufend überschrieben. Wechseln startet den Rückblick neu.",
-                       "RAM: the lookback lives only in memory — no files, nothing in Explorer. Disk: for long lookbacks (up to 30 min); the files sit hidden in the buffer folder and are overwritten continuously. Switching starts the lookback over."),
+            Text = L.T("RAM: Der Rückblick bleibt im Arbeitsspeicher. Festplatte: Für lange Rückblicke bis 30 Minuten. Alte Segmente werden laufend aus dem versteckten Buffer-Ordner entfernt. Wechseln startet den Rückblick neu.",
+                       "RAM keeps the lookback in memory. Disk supports longer lookbacks of up to 30 minutes. Old segments are continuously removed from the hidden buffer folder. Switching starts the lookback over."),
             Style = (Style)FindResource("MutedStyle"),
             Margin = new Thickness(0, 4, 0, 0),
             TextWrapping = TextWrapping.Wrap
         }));
+        AddDiskLimit(L.T("Festplatten-Cache maximal", "Maximum disk cache"), host.Settings.Current.ReplayBuffer.MaxDiskMB,
+            new[] { 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 }, value => host.Settings.Current.ReplayBuffer.MaxDiskMB = value);
+        AddDiskLimit(L.T("Freien Platz reservieren", "Keep disk space free"), host.Settings.Current.ReplayBuffer.MinimumFreeDiskMB,
+            new[] { 1024, 2048, 5120, 10240, 20480 }, value => host.Settings.Current.ReplayBuffer.MinimumFreeDiskMB = value);
+        BufferRows.Children.Add(new TextBlock
+        {
+            Style = (Style)FindResource("MutedStyle"), TextWrapping = TextWrapping.Wrap,
+            Text = L.T("Beide Grenzen gelten unabhängig vom Rückblick. Wird es eng, wird der Buffer gekürzt oder gestoppt; fertige Clips werden nicht automatisch gelöscht.",
+                       "Both limits apply independently of lookback length. Low space shortens or stops the buffer; completed clips are never deleted automatically.")
+        });
         RefreshBufferHint();
+
+        void AddDiskLimit(string label, int current, int[] choices, Action<int> assign)
+        {
+            var picker = new ComboBox();
+            foreach (int value in choices.Append(current).Distinct().OrderBy(v => v))
+                picker.Items.Add(new ComboBoxItem { Content = DiskPlan.FormatBytes((long)value << 20), Tag = value });
+            picker.SelectedItem = picker.Items.Cast<ComboBoxItem>().First(i => (int)i.Tag == current);
+            picker.SelectionChanged += (_, _) =>
+            {
+                if (picker.SelectedItem is not ComboBoxItem { Tag: int value }) return;
+                assign(value);
+                host.Settings.Save();
+                host.ReplayBuffer.RequestRestart();
+                RefreshBufferHint();
+            };
+            BufferRows.Children.Add(LabeledRow(label, picker));
+        }
     }
 
     /// <summary>

@@ -200,7 +200,7 @@ public sealed class HotkeyService : IDisposable
         return IntPtr.Zero;
     }
 
-    private static string DescribeBinding(HotkeyBinding b)
+    public static string DescribeBinding(HotkeyBinding b)
     {
         var mods = b.Modifiers == HotkeyModifier.None ? "" : (b.Modifiers + "+");
         var vk = b.Key;

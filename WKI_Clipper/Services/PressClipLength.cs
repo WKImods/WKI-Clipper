@@ -82,12 +82,12 @@ public static class PressClipLength
     }
 
     /// <summary>"F9 in Arma Reforger: 2 min" / "F9 saves 1 min": the status note as text.</summary>
-    public static string StatusText((string? Game, int Seconds) note)
+    public static string StatusText((string? Game, int Seconds) note, string key = "F9")
     {
         string len = DurationText.Format(note.Seconds);
         return note.Game is null
-            ? L.T($"F9 speichert {len}", $"F9 saves {len}")
-            : L.T($"F9 in {note.Game}: {len}", $"F9 in {note.Game}: {len}");
+            ? L.T($"{key} speichert {len}", $"{key} saves {len}")
+            : L.T($"{key} in {note.Game}: {len}", $"{key} in {note.Game}: {len}");
     }
 
     /// <summary>

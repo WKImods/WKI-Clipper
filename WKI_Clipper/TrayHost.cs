@@ -182,11 +182,11 @@ internal static class TrayHost
         cms.Items.Add(new WinForms.ToolStripSeparator());
 
         var bufferItem = new WinForms.ToolStripMenuItem(L.T("Replay-Buffer ein/aus", "Replay buffer on/off"));
-        bufferItem.Click += async (_, _) => { if (_host != null) await _host.ReplayBuffer.ToggleAsync(); };
+        bufferItem.Click += async (_, _) => { if (_host != null) await _host.ToggleReplayBufferAsync(); };
         cms.Items.Add(bufferItem);
 
         var recItem = new WinForms.ToolStripMenuItem(L.T("Recording starten/stoppen", "Start/stop recording"));
-        recItem.Click += async (_, _) => { if (_host != null) await _host.ManualRecording.ToggleAsync(); };
+        recItem.Click += async (_, _) => { if (_host != null) await _host.ToggleRecordingAsync(); };
         cms.Items.Add(recItem);
 
         var shotItem = new WinForms.ToolStripMenuItem("Screenshot");

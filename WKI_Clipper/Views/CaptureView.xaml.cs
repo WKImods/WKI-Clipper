@@ -28,6 +28,8 @@ public partial class CaptureView : UserControl
     private TextBlock? _targetText;
     private TextBlock? _audioText;
     private TextBlock? _noteText;
+    private TextBlock? _diagnosticsText;
+    private readonly System.Collections.Generic.Dictionary<string, Button> _actionButtons = new();
     // Shown in the Automatik panel while the lookback is long: Alt-Tab leaves holes in a 5+ minute clip.
     private TextBlock? _autoLongWarn;
     private System.Windows.Shapes.Ellipse? _bufferDot;
@@ -91,8 +93,8 @@ public partial class CaptureView : UserControl
 
         HeadingText.Text = L.T("Aufnahme", "Capture");
         SubheadingText.Text = L.T(
-            "Was geclippt wird — gilt für F9-Clip und Strg+F9-Aufnahme gleichermaßen. Änderungen wirken sofort.",
-            "What gets clipped — applies to both the F9 clip and the Ctrl+F9 recording. Changes take effect immediately.");
+            "Hier prüfst du Bild, Ton und verfügbaren Rückblick. Wähle dein Spiel oder einen Monitor; stelle im Audio-Widget Mikrofon und Tonspuren ein. Änderungen wirken sofort.",
+            "Check video, audio and available lookback here. Choose your game or a monitor; set microphone and tracks in the Audio widget. Changes apply immediately.");
 
         // ---- Live "what gets captured" head ----
         _targetText = new TextBlock
@@ -111,17 +113,19 @@ public partial class CaptureView : UserControl
         headStack.Children.Add(_targetText);
         headStack.Children.Add(_audioText);
         headStack.Children.Add(_noteText);
+        _diagnosticsText = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0), Style = (Style)FindResource("MutedStyle") };
+        headStack.Children.Add(_diagnosticsText);
         headStack.Children.Add(new Border { Height = 1, Background = (Brush)FindResource("BorderBrush"), Margin = new Thickness(0, 12, 0, 12) });
         headStack.Children.Add(MakeIconRow(_bufferDot, _bufferText));
         headStack.Children.Add(MakeIconRow(_recDot, _recText));
         RowsContainer.Children.Add(MakeCard(
             L.T("Was wird aufgenommen?", "What gets captured?"),
-            L.T("Gilt für F9-Clip und Strg+F9-Aufnahme.", "Applies to the F9 clip and the Ctrl+F9 recording."),
+            L.T("Aufnahmeziel und Bereitschaft für deine Clips.", "Capture target and readiness for your clips."),
             headStack));
 
         // ---- Target mode ----
         var modeStack = new StackPanel();
-        _autoRadio = MakeRadio(L.T("Automatik (Spiel im Vordergrund)", "Automatic (foreground game)"));
+        _autoRadio = MakeRadio(L.T("Automatik (Fenster im Vordergrund)", "Automatic (foreground window)"));
         _windowRadio = MakeRadio(L.T("Bestimmtes Fenster", "Specific window"));
         _monitorRadio = MakeRadio(L.T("Ganzer Monitor", "Whole monitor"));
         var mode = host.Settings.Current.Capture.Mode;
@@ -247,16 +251,19 @@ public partial class CaptureView : UserControl
 
         // ---- Actions ----
         var actions = new UniformGrid { Columns = 2, Rows = 2, Margin = new Thickness(0, 2, 0, 0) };
-        actions.Children.Add(MakeActionButton(L.T("Clip speichern  (F9)", "Save clip  (F9)"), accent: true, hideFirst: false, async h => await h.ReplayBuffer.SaveLastAsync()));
-        actions.Children.Add(MakeActionButton(L.T("Aufnahme  (Strg+F9)", "Recording  (Ctrl+F9)"), accent: false, hideFirst: true, async h =>
-        {
-            if (!h.ManualRecording.IsRecording) await h.ManualRecording.ToggleAsync();
-            else await h.ManualRecording.ToggleAsync();
-        }));
+        AddAction(HotkeyActions.SaveReplay, true, false, async h => await h.ReplayBuffer.SaveLastAsync());
+        AddAction(HotkeyActions.ToggleRecording, false, true, async h => await h.ToggleRecordingAsync());
         // Screenshot hides the whole overlay centrally (ScreenshotService.OverlayHider), so no local hideFirst.
-        actions.Children.Add(MakeActionButton(L.T("Screenshot  (F10)", "Screenshot  (F10)"), accent: false, hideFirst: false, async h => await h.Screenshots.CaptureAsync()));
-        actions.Children.Add(MakeActionButton(L.T("Buffer ein/aus  (Strg+F10)", "Buffer on/off  (Ctrl+F10)"), accent: false, hideFirst: false, async h => await h.ReplayBuffer.ToggleAsync()));
+        AddAction(HotkeyActions.Screenshot, false, false, async h => await h.Screenshots.CaptureAsync());
+        AddAction(HotkeyActions.ToggleBuffer, false, false, async h => await h.ToggleReplayBufferAsync());
         RowsContainer.Children.Add(MakeCard(L.T("Aktionen", "Actions"), L.T("Per Klick oder Hotkey.", "Via click or hotkey."), actions));
+
+        void AddAction(string id, bool accent, bool hide, Func<AppHost, System.Threading.Tasks.Task> execute)
+        {
+            var button = MakeActionButton("", accent, hide, execute);
+            _actionButtons[id] = button;
+            actions.Children.Add(button);
+        }
     }
 
     private void SetMode(CaptureMode mode)
@@ -339,6 +346,38 @@ public partial class CaptureView : UserControl
         if (!IsVisible) return;
         var host = App.Host;
         if (host is null || _targetText is null) return;
+        var settings = host.Settings.Current;
+        string clipKey = ClipActions.BindingHint(settings, HotkeyActions.SaveReplay);
+        string recordingKey = ClipActions.BindingHint(settings, HotkeyActions.ToggleRecording);
+        string bufferKey = ClipActions.BindingHint(settings, HotkeyActions.ToggleBuffer);
+        foreach (var (id, button) in _actionButtons)
+        {
+            string label = id switch
+            {
+                HotkeyActions.SaveReplay => L.T("Clip speichern", "Save clip"),
+                HotkeyActions.ToggleRecording => L.T("Aufnahme", "Recording"),
+                HotkeyActions.Screenshot => "Screenshot",
+                _ => L.T("Buffer ein/aus", "Buffer on/off")
+            };
+            button.Content = label + "  (" + ClipActions.BindingHint(host.Settings.Current, id) + ")";
+        }
+        if (_diagnosticsText is not null)
+        {
+            string readiness = host.IsDetectingCodecs
+                ? L.T("Aufnahme wird vorbereitet: verfügbare Encoder werden geprüft.", "Preparing capture: checking available encoders.")
+                : host.ReplayBuffer.IsRunning
+                    ? L.T($"Encoder aktiv · {settings.Video.Codec}", $"Encoder active · {settings.Video.Codec}")
+                    : L.T("Replay pausiert. Mit Buffer ein/aus starten.", "Replay paused. Use Buffer on/off to start.");
+            if (host.LastCaptureError is { } problem) readiness += "\n" + problem;
+            string? audioWarning = host.ManualRecording.IsRecording ? host.ManualRecording.AudioWarning
+                : host.ReplayBuffer.IsRunning ? host.ReplayBuffer.AudioWarning : null;
+            if (audioWarning is not null)
+                readiness += L.T($"\nAudioquelle nicht verfügbar: {audioWarning}", $"\nAudio source unavailable: {audioWarning}");
+            if (host.Settings.PersistenceError is not null)
+                readiness += L.T("\nEinstellungen konnten nicht gespeichert werden. Änderungen sind nur vorübergehend.",
+                                 "\nSettings could not be saved. Changes are temporary.");
+            _diagnosticsText.Text = readiness;
+        }
 
         // What Ctrl+F9 would capture right now (fresh resolve of the current profile; the
         // topology comes from the cache, so this 1-s tick creates no device).
@@ -373,8 +412,8 @@ public partial class CaptureView : UserControl
         if (bufferPlan is { } bp && preview is { } pv && bp.VideoLabel != pv.VideoLabel)
         {
             _noteText!.Text = L.T(
-                $"Hinweis: Strg+F9 würde gerade stattdessen aufnehmen: {pv.VideoLabel}. F9 bleibt beim oben gepinnten Ziel.",
-                $"Note: Ctrl+F9 would currently capture instead: {pv.VideoLabel}. F9 stays on the pinned target above.");
+                $"Manuelle Aufnahme ({recordingKey}): {pv.VideoLabel}. Replay-Clips bleiben beim Ziel oben.",
+                $"Manual recording ({recordingKey}): {pv.VideoLabel}. Replay clips stay on the target above.");
             _noteText.Visibility = Visibility.Visible;
         }
         else
@@ -391,13 +430,14 @@ public partial class CaptureView : UserControl
             string storage = host.ReplayBuffer.StorageLine is { } line ? " · " + line : "";
             // The "shortened" hint belongs to the ring value ({avail}), so it sits right behind it; F9 may save less
             // (a game's own length) - the note comes after.
-            string f9 = host.F9StatusNote() is { } note ? " · " + note : "";
-            _bufferText!.Text = L.T($"Buffer aktiv · {avail} bereit für F9{limited}{f9}{storage}", $"Buffer active · {avail} ready for F9{limited}{f9}{storage}");
+            string shorter = host.F9StatusNote() is { } note ? " · " + note : "";
+            _bufferText!.Text = L.T($"Buffer aktiv · {avail} verfügbar{limited} · Clip speichern ({clipKey}){shorter}{storage}",
+                                    $"Buffer active · {avail} available{limited} · Save clip ({clipKey}){shorter}{storage}");
         }
         else
         {
             _bufferDot!.Fill = new SolidColorBrush(Grey);
-            _bufferText!.Text = L.T("Buffer aus · Strg+F10 startet ihn", "Buffer off · Ctrl+F10 starts it");
+            _bufferText!.Text = L.T($"Buffer aus · Start ({bufferKey})", $"Buffer off · Start ({bufferKey})");
         }
 
         if (host.ManualRecording.IsRecording)

@@ -29,6 +29,7 @@ public sealed class AudioTrackSet : IDisposable
 
     /// <summary>True when the mic is on its own second track.</summary>
     public bool Separate { get; }
+    public event Action<string>? SourceFailed;
 
     public AudioTrackSet(AppSettings settings, SystemAudioMode sysMode, int? gamePid = null)
     {
@@ -49,6 +50,7 @@ public sealed class AudioTrackSet : IDisposable
             _mixed = new AudioPipeService(settings, sysMode, gamePid, AudioSourceMask.Both);
             _pipes.Add(_mixed);
         }
+        foreach (var pipe in _pipes) pipe.SourceFailed += reason => SourceFailed?.Invoke(reason);
     }
 
     public bool HasAnyAudio() => _pipes.Any(p => p.HasAnyAudio());

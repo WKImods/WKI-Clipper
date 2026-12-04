@@ -1,62 +1,70 @@
 #requires -Version 5.1
-<#
-WKI Clipper - build script
-  - publishes the app self-contained (single .exe, ~75 MB)
-  - bundles ffmpeg.exe (gyan full build, ~214 MB) for AMD/NVIDIA/Intel encoders
-  - compiles installer.iss with Inno Setup
-#>
+[CmdletBinding()]
+param(
+    [string] $FFmpegPath,
+    [ValidatePattern('^([A-Fa-f0-9]{64})?$')]
+    [string] $ExpectedFFmpegSha256
+)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+$project = Join-Path $root 'WKI_Clipper\WKI_Clipper.csproj'
+[xml] $projectXml = Get-Content -LiteralPath $project -Raw
+$version = [string] ($projectXml.Project.PropertyGroup.Version | Select-Object -First 1)
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version in the project file.' }
 
-Write-Host "== WKI Clipper Build ==" -ForegroundColor Cyan
+$iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw "Inno Setup not found: $iscc" }
 
-$pub = Join-Path $root 'publish'
-if (Test-Path $pub) { Remove-Item $pub -Recurse -Force }
+if (-not $FFmpegPath) { $FFmpegPath = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source }
+if (-not $FFmpegPath) {
+    $packagePattern = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_*\ffmpeg-*-full_build\bin\ffmpeg.exe'
+    $FFmpegPath = Get-ChildItem -Path $packagePattern -File -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $FFmpegPath) { throw 'Pass -FFmpegPath or install Gyan.FFmpeg.' }
+$ffmpeg = (Resolve-Path -LiteralPath $FFmpegPath).Path
+$ffHash = (Get-FileHash -LiteralPath $ffmpeg -Algorithm SHA256).Hash
+if ($ExpectedFFmpegSha256 -and $ffHash -ne $ExpectedFFmpegSha256) { throw 'FFmpeg SHA256 does not match the expected build.' }
+$ffVersionOutput = & $ffmpeg -version
+$ffVersion = $ffVersionOutput | Select-Object -First 1
+if ($LASTEXITCODE -ne 0 -or -not $ffVersion) { throw 'Could not identify the FFmpeg binary.' }
 
-Write-Host "`n[1/4] dotnet publish (self-contained single-file)..." -ForegroundColor Yellow
-dotnet publish (Join-Path $root 'WKI_Clipper\WKI_Clipper.csproj') `
-    -c Release `
-    -r win-x64 `
-    --self-contained true `
-    -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=None `
-    -p:DebugSymbols=false `
-    -p:EnableCompressionInSingleFile=true `
-    -o $pub | Out-Null
-
-$exePath = Join-Path $pub 'WKI_Clipper.exe'
-if (-not (Test-Path $exePath)) {
-    throw ("Publish failed - WKI_Clipper.exe not found in " + $pub)
+$publishParent = Join-Path $root '.release-build\package'
+New-Item -ItemType Directory -Path $publishParent -Force | Out-Null
+$publish = Join-Path $publishParent "$version-$([Guid]::NewGuid().ToString('N'))"
+Write-Host "Publishing WKI Clipper $version"
+dotnet publish $project -c Release -r win-x64 --self-contained true `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:DebugType=None -p:DebugSymbols=false -p:EnableCompressionInSingleFile=true `
+    -p:MSBuildEnableWorkloadResolver=false -o $publish
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish 'WKI_Clipper.exe'))) {
+    throw 'Self-contained app publish failed.'
 }
 
-Write-Host "`n[2/4] Bundling FFmpeg..." -ForegroundColor Yellow
-$ffSrc = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
-if (-not $ffSrc) {
-    $candidates = Get-ChildItem `
-        "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_*\ffmpeg-*-full_build\bin\ffmpeg.exe" `
-        -ErrorAction SilentlyContinue
-    if ($candidates) { $ffSrc = $candidates[0].FullName }
+$ffDest = Join-Path $publish 'Assets\ffmpeg'
+New-Item -ItemType Directory -Path $ffDest -Force | Out-Null
+Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $ffDest 'ffmpeg.exe') -Force
+$ffDistribution = Split-Path -Parent (Split-Path -Parent $ffmpeg)
+foreach ($notice in @('LICENSE', 'README.txt')) {
+    $source = Join-Path $ffDistribution $notice
+    if ((Split-Path -Leaf (Split-Path -Parent $ffmpeg)) -eq 'bin' -and (Test-Path -LiteralPath $source -PathType Leaf)) {
+        Copy-Item -LiteralPath $source -Destination $ffDest -Force
+    }
 }
-if (-not $ffSrc) {
-    throw "ffmpeg.exe not found. Install it: winget install Gyan.FFmpeg"
-}
-$ffDst = Join-Path $pub 'Assets\ffmpeg'
-New-Item -ItemType Directory -Path $ffDst -Force | Out-Null
-Copy-Item $ffSrc $ffDst -Force
-$ffSize = "{0:N1} MB" -f ((Get-Item (Join-Path $ffDst 'ffmpeg.exe')).Length / 1MB)
-Write-Host ("  ffmpeg.exe ($ffSize) bundled from " + $ffSrc)
 
-Write-Host "`n[3/4] Compiling Inno Setup..." -ForegroundColor Yellow
-$iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $iscc)) {
-    throw ("Inno Setup 6 not found at " + $iscc)
+& $iscc "/DAppVersion=$version" "/DPublishDir=$publish" (Join-Path $root 'installer.iss') /Q
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
+$installer = Get-Item -LiteralPath (Join-Path $root "installer_output\WKI_Clipper_Setup_$version.exe")
+$setupHash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
+Set-Content -LiteralPath ($installer.FullName + '.sha256') -Encoding ascii -Value "$setupHash  $($installer.Name)"
+$manifest = [ordered]@{
+    version = $version
+    installer = $installer.Name
+    installerSha256 = $setupHash
+    ffmpegVersion = $ffVersion
+    ffmpegSha256 = $ffHash
 }
-& $iscc (Join-Path $root 'installer.iss') /Q
-if ($LASTEXITCODE -ne 0) { throw ("ISCC failed with exit " + $LASTEXITCODE) }
-
-Write-Host "`n[4/4] Done." -ForegroundColor Green
-$out = Get-ChildItem (Join-Path $root 'installer_output\*.exe') | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-$outSize = "{0:N1} MB" -f ($out.Length / 1MB)
-Write-Host ("`nSetup.exe: " + $out.FullName + " (" + $outSize + ")") -ForegroundColor Cyan
+$manifest | ConvertTo-Json | Set-Content -LiteralPath ($installer.FullName + '.build.json') -Encoding UTF8
+Write-Host "Installer: $($installer.FullName)"
+Write-Host "SHA256:    $setupHash"

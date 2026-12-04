@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace WKI_Clipper.Services;
 
@@ -18,6 +20,15 @@ public sealed record DiskForecast(int DurationSeconds, long RequiredBytes, long 
 /// </summary>
 public static class DiskPlan
 {
+    public static long WriteAllowance(long freeBytes, long cacheBytes, int maxDiskMB, int minimumFreeDiskMB)
+        => Math.Max(0, Math.Min(((long)maxDiskMB << 20) - cacheBytes, freeBytes - ((long)minimumFreeDiskMB << 20)));
+
+    internal static long OutputWriteAllowance(bool sameVolume, long cacheFree, long outputFree,
+        int minimumFreeDiskMB, long writerHeadroom)
+        => sameVolume
+            ? Math.Max(0, Math.Min(cacheFree, outputFree) - ((long)minimumFreeDiskMB << 20) - writerHeadroom)
+            : outputFree;
+
     public const long HeadroomBytes = 1L << 30;      // must stay free once the ring is full (pre-start rule)
     public const long LowSpaceBytes = 512L << 20;    // runtime guard trigger
     public const long CriticalBytes = 128L << 20;    // stop the buffer
@@ -104,21 +115,74 @@ public static class DiskProbe
 {
     /// <summary>False for UNC paths, relative paths and drives that are not ready; never throws.</summary>
     public static bool TryGetFreeSpace(string folder, out long freeBytes, out string drive)
+        => TryGetFreeSpace(folder, out freeBytes, out drive, out _);
+
+    internal static bool TryGetFreeSpace(string folder, out long freeBytes, out string drive, out string volume)
     {
         freeBytes = 0;
-        drive = "";
+        drive = volume = "";
         try
         {
-            if (string.IsNullOrWhiteSpace(folder)) return false;
+            if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder)) return false;
             string full = Path.GetFullPath(folder);
             string? root = Path.GetPathRoot(full);
             if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal)) return false;
-            var info = new DriveInfo(root);
-            if (!info.IsReady) return false;
-            freeBytes = info.AvailableFreeSpace;
-            drive = root.TrimEnd('\\');
+            DirectoryInfo? existing = new(full);
+            while (existing is not null && !existing.Exists) existing = existing.Parent;
+            if (existing is null) return false;
+            string path = existing.FullName;
+            if (!Path.EndsInDirectorySeparator(path)) path += Path.DirectorySeparatorChar;
+            var mount = new StringBuilder(32768);
+            var identity = new StringBuilder(64);
+            if (!GetVolumePathName(path, mount, mount.Capacity) ||
+                !GetVolumeNameForVolumeMountPoint(mount.ToString(), identity, identity.Capacity) ||
+                !GetDiskFreeSpaceEx(path, out long available, out _, out _)) return false;
+            freeBytes = available;
+            drive = mount.ToString().TrimEnd('\\');
+            volume = identity.ToString();
             return true;
         }
+        catch { return false; }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumePathName(string fileName, StringBuilder volumePath, int bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumeNameForVolumeMountPoint(string mount, StringBuilder volumeName, int bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetDiskFreeSpaceEx(string directory, out long available, out long total, out long free);
+
+    internal static bool NoReparseAncestors(string dir)
+    {
+        try
+        {
+            for (var folder = new DirectoryInfo(dir); folder != null; folder = folder.Parent)
+            {
+                if (folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public static bool TryCacheBytes(string dir, out long bytes, bool allowMissing = false)
+    {
+        bytes = 0;
+        try
+        {
+            var directory = new DirectoryInfo(dir);
+            if (!NoReparseAncestors(dir)) return false;
+            foreach (var file in directory.EnumerateFiles())
+            {
+                if (!BufferFolderRules.IsOwnBufferFile(file.Name)) continue;
+                if ((file.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                bytes = checked(bytes + file.Length);
+            }
+            return true;
+        }
+        catch (DirectoryNotFoundException) { return allowMissing; }
         catch { return false; }
     }
 

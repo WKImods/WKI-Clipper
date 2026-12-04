@@ -5,10 +5,13 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <DockPanel Grid.Row="0" Margin="0,0,0,6">
+        <CheckBox x:Name="AutoConnectBox" Grid.Row="0" Margin="0,0,0,8"
+                  Foreground="{DynamicResource MutedBrush}" Checked="OnAutoConnectChanged" Unchecked="OnAutoConnectChanged" />
+        <DockPanel Grid.Row="1" Margin="0,0,0,6">
             <Ellipse x:Name="ConnDot" Width="9" Height="9" VerticalAlignment="Center"
                      Margin="0,0,7,0" Fill="#555555" />
             <Button x:Name="ReconnectBtn" DockPanel.Dock="Right" Padding="8,3"
@@ -21,13 +24,13 @@
         </DockPanel>
 
         <!-- Shown when Twitch never confirmed the channel (typo or renamed channel) -->
-        <Border x:Name="ChannelWarning" Grid.Row="1" Visibility="Collapsed"
+        <Border x:Name="ChannelWarning" Grid.Row="2" Visibility="Collapsed"
                 Background="#26E5484D" BorderBrush="{StaticResource DangerBrush}" BorderThickness="1"
                 CornerRadius="8" Padding="10,6" Margin="0,0,0,6">
             <TextBlock x:Name="ChannelWarningText" TextWrapping="Wrap" />
         </Border>
 
-        <ScrollViewer x:Name="Scroller" Grid.Row="2" VerticalScrollBarVisibility="Auto"
+        <ScrollViewer x:Name="Scroller" Grid.Row="3" VerticalScrollBarVisibility="Auto"
                       ScrollChanged="OnScrollChanged">
             <StackPanel x:Name="Messages" />
         </ScrollViewer>

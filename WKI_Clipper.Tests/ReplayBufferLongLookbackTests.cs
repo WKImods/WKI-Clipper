@@ -82,15 +82,15 @@ public sealed class ReplayBufferLongLookbackTests : IDisposable
         => Assert.Equal(1800, _buffer.Forecast(100_000).DurationSeconds);
 
     [Fact]
-    public void Forecast_on_a_network_folder_cannot_know_the_free_space_and_so_does_not_limit()
+    public void Forecast_on_an_unknown_network_volume_refuses_disk_recording()
     {
         _settings.Current.Output.BufferFolder = @"\\server\share\buffer";
         var f = _buffer.Forecast(1800);
 
         Assert.False(f.Known);
         Assert.False(f.Decision.Shortened);
-        Assert.False(f.Decision.CannotStart);
-        Assert.Equal(1800, f.Decision.EffectiveSeconds);
+        Assert.True(f.Decision.CannotStart);
+        Assert.Equal(0, f.Decision.EffectiveSeconds);
     }
 
     [Fact]

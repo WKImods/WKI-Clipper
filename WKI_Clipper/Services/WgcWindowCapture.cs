@@ -36,7 +36,7 @@ public sealed class WgcWindowCapture : IDisposable
     private readonly object _frameLock = new();
     private readonly byte[] _latest;
     private bool _hasFrame;
-    private bool _invalidated;
+    private int _invalidated;
     private volatile bool _disposed;
 
     private readonly int _itemW;
@@ -106,7 +106,7 @@ public sealed class WgcWindowCapture : IDisposable
         _session.IsCursorCaptureEnabled = true;
         // No yellow capture border (Win11 / 10 21H2+). Older builds throw — capture stays functional.
         try { _session.IsBorderRequired = false; } catch { }
-        _session.StartCapture();
+
 
         Logger.Info($"WGC capture started: '{_item.DisplayName}' {_itemW}×{_itemH} (frames {Width}×{Height})");
 
@@ -126,6 +126,8 @@ public sealed class WgcWindowCapture : IDisposable
             }
         });
     }
+
+    public void Start() => _session.StartCapture();
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
@@ -163,7 +165,7 @@ public sealed class WgcWindowCapture : IDisposable
         }
         catch (Exception ex)
         {
-            if (!_disposed) Logger.Error("WGC frame processing failed", ex);
+            if (!_disposed) Invalidate(ex.Message);
         }
     }
 
@@ -172,7 +174,7 @@ public sealed class WgcWindowCapture : IDisposable
     {
         lock (_frameLock)
         {
-            if (!_hasFrame) return false;
+            if (!_hasFrame || System.Threading.Volatile.Read(ref _invalidated) != 0) return false;
             Buffer.BlockCopy(_latest, 0, dest, 0, Math.Min(dest.Length, _latest.Length));
             return true;
         }
@@ -180,8 +182,7 @@ public sealed class WgcWindowCapture : IDisposable
 
     private void Invalidate(string reason)
     {
-        if (_invalidated || _disposed) return;
-        _invalidated = true;
+        if (_disposed || System.Threading.Interlocked.Exchange(ref _invalidated, 1) != 0) return;
         Logger.Info($"WGC target invalidated: {reason}");
         TargetInvalidated?.Invoke(reason);
     }

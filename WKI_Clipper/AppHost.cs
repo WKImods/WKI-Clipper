@@ -13,6 +13,48 @@ namespace WKI_Clipper;
 /// </summary>
 public sealed class AppHost : IDisposable
 {
+    private bool _disposed;
+    private readonly CaptureStartupGate _captureStartup = new();
+    private readonly CancellationTokenSource _codecProbes = new();
+    public Task CodecsReady { get; private set; } = Task.CompletedTask;
+    public bool IsDetectingCodecs => !CodecsReady.IsCompleted;
+    public string? LastCaptureError { get; private set; }
+
+    public Task StartCaptureOnLaunchAsync() => _captureStartup.StartWhenReadyAsync(CodecsReady,
+        () => !_disposed && Settings.Current.ReplayBuffer.Enabled && Settings.Current.Behavior.StartBufferOnLaunch
+              && !ManualRecording.IsRecording, ReplayBuffer.Start);
+
+    public async Task ToggleReplayBufferAsync()
+    {
+        if (_captureStartup.CancelPending()) return;
+        if (ReplayBuffer.IsRunning || ReplayBuffer.AutoRestartPending) await StopReplayBufferAsync();
+        else await StartReplayBufferAsync();
+    }
+
+    public Task StartReplayBufferAsync() => _captureStartup.StartWhenReadyAsync(CodecsReady,
+        () => !_disposed && !ManualRecording.IsRecording && !ReplayBuffer.IsRunning && !ReplayBuffer.AutoRestartPending,
+        () =>
+        {
+            if (!Settings.Current.ReplayBuffer.Enabled)
+            {
+                Settings.Current.ReplayBuffer.Enabled = true;
+                Settings.Save();
+            }
+            ReplayBuffer.Start();
+        });
+
+    public Task StopReplayBufferAsync()
+    {
+        _captureStartup.CancelPending();
+        return ReplayBuffer.StopAsync();
+    }
+
+    public async Task ToggleRecordingAsync()
+    {
+        _captureStartup.CancelPending();
+        await CodecsReady;
+        if (!_disposed) await ManualRecording.ToggleAsync();
+    }
     public SettingsService Settings { get; }
     public HotkeyService Hotkeys { get; }
     public ManualRecordingService ManualRecording { get; }
@@ -78,7 +120,7 @@ public sealed class AppHost : IDisposable
         var game = CurrentGame;
         string? name = game is not null && EffectiveSettings.ProfileKey(game.ExeName) == EffectiveSettings.ProfileKey(exe)
             ? game.DisplayName : null;
-        string? note = PressClipLength.StatusNote(settings, exe, name, ring) is { } n ? PressClipLength.StatusText(n) : null;
+        string? note = PressClipLength.StatusNote(settings, exe, name, ring) is { } n ? PressClipLength.StatusText(n, ClipActions.BindingHint(settings, HotkeyActions.SaveReplay)) : null;
         return (PressClipLength.Resolve(ring, settings, exe).Seconds, note);
     }
 
@@ -551,7 +593,9 @@ public sealed class AppHost : IDisposable
         Hotkeys.Initialize();
         lock (_shortcutHotkeyGate) _shortcutHotkeySignature = ShortcutHotkeys.Signature(Settings.Current.Shortcuts.Items);   // what Initialize just registered
         // Codec detection runs async; not blocking startup.
-        _ = DetectCodecsAsync();
+        CodecsReady = DetectCodecsAsync(_codecProbes.Token);
+        ReplayBuffer.BufferError += (_, message) => LastCaptureError = message;
+        ReplayBuffer.BufferStateChanged += (_, running) => { if (running) LastCaptureError = null; };
         // A crash mid-encode leaves "*.mp4.part" behind; sweep those off the UI thread.
         _ = Task.Run(() => Jobs.CleanupStaleParts());
         // ... and a 2-pass Discord compress leaves its pass-1 statistics (hundreds of MB for a long clip) the same way.
@@ -687,34 +731,45 @@ public sealed class AppHost : IDisposable
         }
     }
 
-    private async Task DetectCodecsAsync()
+    private async Task DetectCodecsAsync(CancellationToken cancellationToken)
     {
         try
         {
             if (!FFmpeg.IsAvailable())
             {
                 Logger.Warn("ffmpeg.exe not found — codec detection skipped");
-                AvailableCodecs = new[] { new CodecInfo("libx264", "H.264 (CPU)") };
+                LastCaptureError = L.T("FFmpeg fehlt. Aufnahme ist erst nach der Reparatur der Installation möglich.",
+                                       "FFmpeg is missing. Repair the installation to record.");
                 return;
+            }
+
+            async Task<bool> ProbeAsync(string name)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return await FFmpeg.HasEncoderAsync(name, cancellationToken);
             }
 
             var detected = new List<CodecInfo>();
             // AMD AMF
-            if (await FFmpeg.HasEncoderAsync("h264_amf"))   detected.Add(new CodecInfo("h264_amf",   "H.264 (AMD GPU)"));
-            if (await FFmpeg.HasEncoderAsync("hevc_amf"))   detected.Add(new CodecInfo("hevc_amf",   "H.265 / HEVC (AMD GPU)"));
-            if (await FFmpeg.HasEncoderAsync("av1_amf"))    detected.Add(new CodecInfo("av1_amf",    "AV1 (AMD GPU)"));
+            if (await ProbeAsync("h264_amf"))   detected.Add(new CodecInfo("h264_amf",   "H.264 (AMD GPU)"));
+            if (await ProbeAsync("hevc_amf"))   detected.Add(new CodecInfo("hevc_amf",   "H.265 / HEVC (AMD GPU)"));
+            if (await ProbeAsync("av1_amf"))    detected.Add(new CodecInfo("av1_amf",    "AV1 (AMD GPU)"));
             // NVIDIA NVENC
-            if (await FFmpeg.HasEncoderAsync("h264_nvenc")) detected.Add(new CodecInfo("h264_nvenc", "H.264 (NVIDIA GPU)"));
-            if (await FFmpeg.HasEncoderAsync("hevc_nvenc")) detected.Add(new CodecInfo("hevc_nvenc", "H.265 / HEVC (NVIDIA GPU)"));
-            if (await FFmpeg.HasEncoderAsync("av1_nvenc"))  detected.Add(new CodecInfo("av1_nvenc",  "AV1 (NVIDIA GPU, RTX 4000+)"));
+            if (await ProbeAsync("h264_nvenc")) detected.Add(new CodecInfo("h264_nvenc", "H.264 (NVIDIA GPU)"));
+            if (await ProbeAsync("hevc_nvenc")) detected.Add(new CodecInfo("hevc_nvenc", "H.265 / HEVC (NVIDIA GPU)"));
+            if (await ProbeAsync("av1_nvenc"))  detected.Add(new CodecInfo("av1_nvenc",  "AV1 (NVIDIA GPU, RTX 4000+)"));
             // Intel Quick Sync
-            if (await FFmpeg.HasEncoderAsync("h264_qsv"))   detected.Add(new CodecInfo("h264_qsv",   "H.264 (Intel Quick Sync)"));
-            if (await FFmpeg.HasEncoderAsync("hevc_qsv"))   detected.Add(new CodecInfo("hevc_qsv",   "H.265 / HEVC (Intel Quick Sync)"));
-            if (await FFmpeg.HasEncoderAsync("av1_qsv"))    detected.Add(new CodecInfo("av1_qsv",    "AV1 (Intel Arc / Quick Sync)"));
+            if (await ProbeAsync("h264_qsv"))   detected.Add(new CodecInfo("h264_qsv",   "H.264 (Intel Quick Sync)"));
+            if (await ProbeAsync("hevc_qsv"))   detected.Add(new CodecInfo("hevc_qsv",   "H.265 / HEVC (Intel Quick Sync)"));
+            if (await ProbeAsync("av1_qsv"))    detected.Add(new CodecInfo("av1_qsv",    "AV1 (Intel Arc / Quick Sync)"));
             // CPU fallback
-            detected.Add(new CodecInfo("libx264", "H.264 (CPU)"));
-            detected.Add(new CodecInfo("libx265", "H.265 / HEVC (CPU)"));
+            if (await ProbeAsync("libx264")) detected.Add(new CodecInfo("libx264", "H.264 (CPU)"));
+            if (await ProbeAsync("libx265")) detected.Add(new CodecInfo("libx265", "H.265 / HEVC (CPU)"));
+            cancellationToken.ThrowIfCancellationRequested();
             AvailableCodecs = detected;
+            if (detected.Count == 0)
+                LastCaptureError = L.T("Kein funktionsfähiger Encoder gefunden. Prüfe FFmpeg und den Grafiktreiber.",
+                                       "No working encoder found. Check FFmpeg and the graphics driver.");
 
             // If user's saved codec doesn't exist on this machine, fall back to the
             // first available one. Persists.
@@ -728,14 +783,21 @@ public sealed class AppHost : IDisposable
             }
             Logger.Info("Codec detection done: " + string.Join(", ", detected.ConvertAll(c => c.FFmpegName)));
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Logger.Error("DetectCodecsAsync failed", ex);
+            LastCaptureError = L.T("Encoder-Prüfung fehlgeschlagen. Details stehen im Log.", "Encoder check failed. See the log for details.");
         }
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _captureStartup.CancelPending();
+        _codecProbes.Cancel();
+        _codecProbes.Dispose();
         // Last chance for notes that could not be saved earlier (locked file).
         try { GalleryMeta.Flush(); } catch (Exception ex) { Logger.Warn("GalleryMeta flush on exit failed: " + ex.Message); }
         DisplayWatcher?.Dispose();   // first: no retarget into a buffer that is going away

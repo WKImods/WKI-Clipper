@@ -32,6 +32,7 @@ public sealed class AudioPipeService : IDisposable
     public bool IsRunning { get; private set; }
     public bool MicActive { get; private set; }
     public bool SystemActive { get; private set; }
+    public event Action<string>? SourceFailed;
     public string? LastError { get; private set; }
 
     private readonly string _pipeName;
@@ -50,7 +51,7 @@ public sealed class AudioPipeService : IDisposable
     private long _bytesPumped;
     /// <summary>Frames of wall-clock-paced silence injected while the sources were idle.</summary>
     private long _silenceFrames;
-    private bool _micSignalSeen;
+
     private DateTime _lastStatsLog = DateTime.UtcNow;
     private readonly string? _micDeviceName;
     private readonly string? _sysDeviceName;
@@ -128,8 +129,17 @@ public sealed class AudioPipeService : IDisposable
                 {
                     _sysCapture = c.capture;
                     _sysBuf = c.buf;
+                    SystemActive = true;
+                    try { c.capture.StartRecording(); }
+                    catch (Exception ex)
+                    {
+                        SystemActive = false;
+                        _sysCapture = null;
+                        _sysBuf = null;
+                        LastError = ex.Message;
+                        c.capture.Dispose();
+                    }
                 }
-                SystemActive = true;
             }
             else
             {
@@ -162,28 +172,12 @@ public sealed class AudioPipeService : IDisposable
                         _micBuf.AddSamples(e.Buffer, 0, e.BytesRecorded);
                         Interlocked.Add(ref _micBytesIn, e.BytesRecorded);
 
-                        // Detect "permission silently denied" — Windows delivers
-                        // bytes but they're all zero. Sample a single short int
-                        // from the middle of the buffer.
-                        if (!_micSignalSeen && e.BytesRecorded >= 8)
-                        {
-                            int mid = e.BytesRecorded / 2;
-                            // Look for any non-trivial sample value
-                            for (int i = 0; i < Math.Min(64, e.BytesRecorded - 4); i += 4)
-                            {
-                                float sample = BitConverter.ToSingle(e.Buffer, mid + i);
-                                if (Math.Abs(sample) > 0.001f)
-                                {
-                                    _micSignalSeen = true;
-                                    Logger.Info("Mic signal confirmed (non-zero samples arriving).");
-                                    break;
-                                }
-                            }
-                        }
+
                     }
                 };
-                _micCapture.StartRecording();
                 MicActive = true;
+                _micCapture.RecordingStopped += (sender, args) => CaptureStopped(sender, args, true);
+                _micCapture.StartRecording();
                 Logger.Info($"Audio mic capture started: {micDev.FriendlyName} | {_micCapture.WaveFormat} | vol={_micVolume:F2}");
             }
             catch (Exception ex)
@@ -281,7 +275,7 @@ public sealed class AudioPipeService : IDisposable
                     string silencePart = silence > 0
                         ? $"  ·  silence {silence * 1000.0 / TargetSampleRate / elapsed:F0} ms/s"
                         : "";
-                    Logger.Info($"Audio throughput  ·  sys {sysIn / 1024 / elapsed:F1} KB/s  ·  mic {micIn / 1024 / elapsed:F1} KB/s  ·  out {out_ / 1024 / elapsed:F1} KB/s  ·  mic_signal={_micSignalSeen}{silencePart}");
+                    Logger.Info($"Audio throughput  ·  sys {sysIn / 1024 / elapsed:F1} KB/s  ·  mic {micIn / 1024 / elapsed:F1} KB/s  ·  out {out_ / 1024 / elapsed:F1} KB/s{silencePart}");
                 }
 
                 ISampleProvider? sysP, micP;
@@ -390,6 +384,11 @@ public sealed class AudioPipeService : IDisposable
         catch (Exception ex)
         {
             Logger.Error("Audio pipe writer failed", ex);
+            if (!ct.IsCancellationRequested)
+            {
+                LastError = ex.Message;
+                SourceFailed?.Invoke(ex.Message);
+            }
         }
     }
 
@@ -493,7 +492,7 @@ public sealed class AudioPipeService : IDisposable
                     Interlocked.Add(ref _sysBytesIn, e.BytesRecorded);
                 }
             };
-            cap.StartRecording();
+            cap.RecordingStopped += (sender, args) => CaptureStopped(sender, args, false);
             return (cap, buf);
         }
         catch (Exception ex)
@@ -541,26 +540,73 @@ public sealed class AudioPipeService : IDisposable
         }
 
         var old = _sysCapture;
+        var oldBuffer = _sysBuf;
+        var oldProvider = _sysProvider;
+        bool oldActive = SystemActive;
         lock (_srcLock)
         {
             _sysCapture = c.capture;
             _sysBuf = c.buf;
             _sysProvider = BuildSysProviderFor(c.buf);
+            SystemActive = true;
+            try { c.capture.StartRecording(); }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                _sysCapture = old;
+                _sysBuf = oldBuffer;
+                _sysProvider = oldProvider;
+                SystemActive = oldActive;
+                c.capture.Dispose();
+                return false;
+            }
         }
         try { old?.StopRecording(); } catch { }
         try { old?.Dispose(); } catch { }
-        SystemActive = true;
         Logger.Info($"AudioPipe: system source swapped in place → mode={mode}, pid={pid?.ToString() ?? "null"}");
         return true;
     }
 
 
 
-    private static ISampleProvider ToTargetFormat(BufferedWaveProvider source)
+    private void CaptureStopped(object? sender, StoppedEventArgs args, bool microphone)
     {
-        ISampleProvider sp = source.ToSampleProvider();
+        lock (_srcLock)
+        {
+            if (_cts?.IsCancellationRequested != false || sender is null) return;
+            if (microphone)
+            {
+                if (!ReferenceEquals(sender, _micCapture) || !MicActive) return;
+                MicActive = false;
+            }
+            else
+            {
+                if (!ReferenceEquals(sender, _sysCapture) || !SystemActive) return;
+                SystemActive = false;
+            }
+            LastError = (microphone ? "Microphone" : "System audio") + ": " +
+                        (args.Exception?.Message ?? L.T("Quelle beendet", "source stopped"));
+        }
+        SourceFailed?.Invoke(LastError);
+    }
+
+    internal static ISampleProvider ToTargetFormat(BufferedWaveProvider source)
+    {
+        IWaveProvider wave = source;
+        int channelMask = 0;
+        if (source.WaveFormat is WaveFormatExtensible ext)
+        {
+            var format = ext.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71")
+                ? WaveFormat.CreateIeeeFloatWaveFormat(ext.SampleRate, ext.Channels)
+                : ext.SubFormat == new Guid("00000001-0000-0010-8000-00aa00389b71")
+                    ? new WaveFormat(ext.SampleRate, ext.BitsPerSample, ext.Channels)
+                    : throw new NotSupportedException($"Unsupported audio subformat: {ext.SubFormat}");
+            wave = new StandardWaveProvider(source, format);
+            channelMask = SurroundStereoProvider.ChannelMask(ext);
+        }
+        ISampleProvider sp = wave.ToSampleProvider();
         if (sp.WaveFormat.Channels == 1) sp = new MonoToStereoSampleProvider(sp);
-        else if (sp.WaveFormat.Channels > 2) sp = new MultiplexingSampleProvider(new[] { sp }, 2);
+        else if (sp.WaveFormat.Channels > 2) sp = new SurroundStereoProvider(sp, channelMask);
         if (sp.WaveFormat.SampleRate != TargetSampleRate)
             sp = new WdlResamplingSampleProvider(sp, TargetSampleRate);
         return sp;
@@ -584,8 +630,8 @@ public sealed class AudioPipeService : IDisposable
 
     public void Stop()
     {
-        if (!IsRunning) return;
-        IsRunning = false;
+        if (!IsRunning && _server is null && _sysCapture is null && _micCapture is null) return;
+        IsRunning = MicActive = SystemActive = false;
         try { _cts?.Cancel(); } catch { }
         try { _sysCapture?.StopRecording(); } catch { }
         try { _micCapture?.StopRecording(); } catch { }

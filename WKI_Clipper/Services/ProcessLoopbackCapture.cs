@@ -241,6 +241,7 @@ internal sealed class ProcessLoopbackCapture : IWaveIn, IActivateAudioInterfaceC
         }
         catch (Exception ex)
         {
+            _isCapturing = false;
             Logger.Error($"ProcessLoopbackCapture loop error (PID {_processId})", ex);
             RecordingStopped?.Invoke(this, new StoppedEventArgs(ex));
         }
@@ -249,7 +250,7 @@ internal sealed class ProcessLoopbackCapture : IWaveIn, IActivateAudioInterfaceC
     private void ReadAvailableData()
     {
         int hr = _captureClient!.GetNextPacketSize(out uint packetSize);
-        if (hr != 0) return;
+        Marshal.ThrowExceptionForHR(hr);
 
         while (packetSize > 0 && _isCapturing)
         {
@@ -260,6 +261,7 @@ internal sealed class ProcessLoopbackCapture : IWaveIn, IActivateAudioInterfaceC
                 out _,
                 out _);
 
+            Marshal.ThrowExceptionForHR(hr);
             if (hr != 0) break;
 
             if (numFramesRead > 0)
@@ -279,9 +281,10 @@ internal sealed class ProcessLoopbackCapture : IWaveIn, IActivateAudioInterfaceC
                 DataAvailable?.Invoke(this, new WaveInEventArgs(data, byteCount));
             }
 
-            _captureClient.ReleaseBuffer(numFramesRead);
+            Marshal.ThrowExceptionForHR(_captureClient.ReleaseBuffer(numFramesRead));
 
             hr = _captureClient.GetNextPacketSize(out packetSize);
+            Marshal.ThrowExceptionForHR(hr);
             if (hr != 0) break;
         }
     }

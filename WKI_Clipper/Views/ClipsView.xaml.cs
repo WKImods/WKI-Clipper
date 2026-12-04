@@ -14,9 +14,18 @@ namespace WKI_Clipper.Views;
 
 public partial class ClipsView : UserControl
 {
-    private enum Filter { All, Clips, Recordings, Screenshots, Compressed }
-    private Filter _filter = Filter.All;
-    private readonly Dictionary<Filter, System.Windows.Controls.Button> _filterButtons = new();
+    private const int PageSize = 24;
+    private static MediaPreviewService? _sharedPreviews;
+    private readonly GalleryLoadSession _loads = new();
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
+    private MediaLibrary? _library;
+    private IReadOnlyList<MediaEntry> _matches = Array.Empty<MediaEntry>();
+    private MediaSort _sort;
+    private int _page;
+    private bool _refreshPending;
+    private long _notesRevision;
+    private MediaFilter _filter = MediaFilter.All;
+    private readonly Dictionary<MediaFilter, System.Windows.Controls.Button> _filterButtons = new();
     private string _search = "";
     private bool _favOnly;
     /// <summary>Selected game folder; null = all games.</summary>
@@ -52,6 +61,21 @@ public partial class ClipsView : UserControl
             SearchBox.ToolTip = L.T("Nach Dateiname oder Notiz suchen…", "Search by file name or note…");
             FavOnly.Content = L.T("★ Favoriten", "★ Favorites");
             BuildFilterButtons();
+            SortBox.Items.Add(L.T("Neueste zuerst", "Newest first"));
+            SortBox.Items.Add(L.T("Älteste zuerst", "Oldest first"));
+            SortBox.Items.Add(L.T("Größte zuerst", "Largest first"));
+            SortBox.Items.Add(L.T("Kleinste zuerst", "Smallest first"));
+            SortBox.SelectedIndex = 0;
+            System.Windows.Automation.AutomationProperties.SetName(SortBox, L.T("Sortierung", "Sort order"));
+            SortBox.SelectionChanged += (_, _) =>
+            {
+                _sort = (MediaSort)SortBox.SelectedIndex;
+                Reload(host, scan: false);
+            };
+            PreviousPage.Content = L.T("Zurück", "Previous");
+            NextPage.Content = L.T("Weiter", "Next");
+            PreviousPage.Click += (_, _) => ChangePage(-1);
+            NextPage.Click += (_, _) => ChangePage(1);
             RefreshBtn.Click += (_, _) =>
             {
                 host.Discord.ClearFinished();   // failed compress jobs show their error until refreshed
@@ -60,6 +84,8 @@ public partial class ClipsView : UserControl
             OpenClipsFolderBtn.Click += (_, _) => OpenFolder(SettingsService.ExpandPath(host.Settings.Current.Output.ClipsFolder));
             OpenShotsFolderBtn.Click += (_, _) => OpenFolder(SettingsService.ExpandPath(host.Settings.Current.Output.ScreenshotsFolder));
         }
+
+        _sharedPreviews ??= new MediaPreviewService(host.FFmpeg.FFmpegPath);
 
         // Progress and errors of Discord compress jobs arrive from a background thread.
         host.Discord.JobChanged -= OnCompressJobChanged;
@@ -78,6 +104,7 @@ public partial class ClipsView : UserControl
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        _loads.Cancel();
         if (App.Host is { } host)
         {
             host.Discord.JobChanged -= OnCompressJobChanged;
@@ -106,7 +133,7 @@ public partial class ClipsView : UserControl
     /// </summary>
     private void RequestReload()
     {
-        if (App.Host is { } host && _reloadDeferral.Request(AnyNoteEditing())) Reload(host);
+        if (IsLoaded && App.Host is { } host && _reloadDeferral.Request(AnyNoteEditing())) Reload(host);
     }
 
     private void OnNoteEditEnded()
@@ -129,20 +156,20 @@ public partial class ClipsView : UserControl
     private void OnSearchChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
         _search = SearchBox.Text ?? "";
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false, debounce: true);
     }
 
     private void OnFavOnlyChanged(object sender, RoutedEventArgs e)
     {
         _favOnly = FavOnly.IsChecked == true;
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false);
     }
 
     private void OnGameFilterChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_rebuildingGameFilter) return;
         _game = GameFilter.SelectedItem is ComboBoxItem { Tag: string g } ? g : null;
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false);
     }
 
     /// <summary>
@@ -173,15 +200,15 @@ public partial class ClipsView : UserControl
 
     private void BuildFilterButtons()
     {
-        foreach (var f in new[] { Filter.All, Filter.Clips, Filter.Recordings, Filter.Screenshots, Filter.Compressed })
+        foreach (var f in new[] { MediaFilter.All, MediaFilter.Clips, MediaFilter.Recordings, MediaFilter.Screenshots, MediaFilter.Compressed })
         {
             var label = f switch
             {
-                Filter.All         => L.T("Alle", "All"),
-                Filter.Clips       => "Clips (F9)",
-                Filter.Recordings  => "Recordings",
-                Filter.Screenshots => "Screenshots",
-                Filter.Compressed  => L.T("Komprimiert", "Compressed"),
+                MediaFilter.All         => L.T("Alle", "All"),
+                MediaFilter.Clips       => "Clips (F9)",
+                MediaFilter.Recordings  => "Recordings",
+                MediaFilter.Screenshots => "Screenshots",
+                MediaFilter.Compressed  => L.T("Komprimiert", "Compressed"),
                 _                  => f.ToString()
             };
             var btn = new System.Windows.Controls.Button
@@ -194,7 +221,7 @@ public partial class ClipsView : UserControl
             {
                 _filter = f;
                 UpdateFilterButtonStates();
-                if (App.Host != null) Reload(App.Host);
+                if (App.Host != null) Reload(App.Host, scan: false);
             };
             _filterButtons[f] = btn;
             FilterRow.Children.Add(btn);
@@ -212,84 +239,143 @@ public partial class ClipsView : UserControl
         }
     }
 
-    private void Reload(AppHost host)
+    private async void Reload(AppHost host, bool scan = true, bool debounce = false)
     {
-        // Whatever waited for the end of an edit is satisfied by this reload.
+        if (!IsLoaded) return;
+        CommitNotes();
+        var token = _loads.Begin();
+        _refreshPending |= scan;
+        PreviousPage.IsEnabled = NextPage.IsEnabled = false;
+        CountText.Text = L.T("Medien werden geladen…", "Loading media…");
+
+        try
+        {
+            if (debounce) await Task.Delay(TimeSpan.FromMilliseconds(250), token);
+            var meta = host.GalleryMeta;
+            if (_refreshPending || _library is null)
+            {
+                var clipsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ClipsFolder);
+                var shotsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ScreenshotsFolder);
+                MediaLibrary scanned;
+                await _scanGate.WaitAsync(token);
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        // Reload locked notes and migrate legacy file-name keys before selecting rows.
+                        meta.Flush();
+                        meta.EnsureMigrated(clipsDir, shotsDir);
+                    }, token);
+                    scanned = await MediaLibrary.ReadAsync(clipsDir, shotsDir, token);
+                }
+                finally { _scanGate.Release(); }
+
+                if (!_loads.IsCurrent(token)) return;
+                _library = scanned;
+                _refreshPending = false;
+                RebuildGameFilter(_library.Entries.Where(i => i.Kind != MediaKind.Compressed).Select(i => i.Game));
+            }
+
+            var library = _library;
+            var filter = _filter;
+            var game = _game;
+            var search = _search;
+            var favorites = _favOnly;
+            var sort = _sort;
+            var notesRevision = _notesRevision;
+            var matches = await Task.Run(() => library.Query(filter, game, search, favorites, sort, meta.GetNote, meta.IsFavorite, token), token);
+            if (!_loads.IsCurrent(token)) return;
+            if (AnyNoteEditing())
+            {
+                _reloadDeferral.Request(true);
+                return;
+            }
+            if (notesRevision != _notesRevision && !string.IsNullOrWhiteSpace(search))
+            {
+                Reload(host, scan: false);
+                return;
+            }
+            _matches = matches;
+            _page = 0;
+            RenderPage(token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!_loads.IsCurrent(token)) return;
+            CountText.Text = L.T("Medien konnten nicht geladen werden.", "Could not load media.");
+            Logger.Error("Gallery load failed", ex);
+        }
+    }
+
+    private void CommitNotes()
+    {
         _reloadDeferral.Done();
-        // Commit open note edits now, synchronously: a removed text box only loses focus (and saves) later, at input
-        // priority - after the new rows have read the old note and showed it.
         foreach (var title in _titles.ToList())
             if (title.IsEditing) title.Commit();
-        _titles.Clear();
+    }
 
+    private void ChangePage(int step)
+    {
+        CommitNotes();
+        if (AnyNoteEditing()) return;
+        _page += step;
+        RenderPage(_loads.Begin());
+    }
+
+    private void RenderPage(CancellationToken token)
+    {
+        _titles.Clear();
         ItemsContainer.Children.Clear();
         _compressLines.Clear();
 
-        var items = new List<MediaEntry>();
+        int offset = _page * PageSize;
+        var rows = _matches.Skip(offset).Take(PageSize).Select(BuildRow).ToArray();
+        foreach (var row in rows) ItemsContainer.Children.Add(row.Card);
+        ItemsScroll.ScrollToTop();
 
-        var clipsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ClipsFolder);
-        var shotsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ScreenshotsFolder);
-        var meta = host.GalleryMeta;
-        // A locked notes file is retried on every refresh, and edits typed meanwhile are saved then.
-        meta.Flush();
-        // Old file-name-keyed notes/stars need the real folders to find their files (no-op once done).
-        meta.EnsureMigrated(clipsDir, shotsDir);
+        EmptyHint.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        CountText.Text = rows.Length == 0 ? L.T("0 Treffer", "0 matches")
+            : L.T($"{offset + 1}–{offset + rows.Length} von {_matches.Count}",
+                $"{offset + 1}–{offset + rows.Length} of {_matches.Count}");
+        PreviousPage.IsEnabled = _page > 0;
+        NextPage.IsEnabled = offset + rows.Length < _matches.Count;
 
-        // Base folder AND one level of game subfolders: since per-game sorting, new captures
-        // live in Clips\<Game>\ — a flat scan would silently hide every one of them.
-        // Replay-buffer segments are never clips, even if the buffer folder overlaps this one.
-        foreach (var (f, game) in GameFolderNaming.EnumerateMedia(clipsDir, f =>
-                 f.Extension.ToLowerInvariant() is ".gif" or ".mp4" or ".mkv" or ".mov"
-                 && !PathRules.IsBufferSegment(f.Name)))
+        if (_library is { } library)
         {
-            // "Komprimiert 20MB" folders hold the Discord copies: a kind of their own, not a game.
-            bool compressed = GameFolderNaming.IsCompressedFolder(game);
-            var kind = compressed ? MediaKind.Compressed
-                     : f.Extension.Equals(".gif", StringComparison.OrdinalIgnoreCase) ? MediaKind.Gif
-                     : f.Name.StartsWith("Rec_", StringComparison.OrdinalIgnoreCase) ? MediaKind.Recording
-                     : MediaKind.Clip;
-            items.Add(new MediaEntry(f.FullName, f.Name, f.LastWriteTime, f.Length, kind, compressed ? null : game,
-                                     GalleryMetaKey.For(GalleryBase.Clips, clipsDir, f.FullName)));
+            var free = string.Join("  ·  ", library.Volumes.Select(volume => volume.FreeBytes is long bytes
+                ? L.T($"{volume.Name} {FormatSize(bytes)} frei", $"{volume.Name} {FormatSize(bytes)} free")
+                : L.T($"{volume.Name} freier Platz unbekannt", $"{volume.Name} free space unknown")));
+            StorageText.Text = L.T(
+                $"{library.Entries.Count} Dateien  ·  {FormatSize(library.TotalBytes)}  ·  {free}",
+                $"{library.Entries.Count} files  ·  {FormatSize(library.TotalBytes)}  ·  {free}");
         }
 
-        foreach (var (f, game) in GameFolderNaming.EnumerateMedia(shotsDir, f =>
-                 f.Extension.ToLowerInvariant() is ".png" or ".jpg" or ".jpeg"))
-        {
-            items.Add(new MediaEntry(f.FullName, f.Name, f.LastWriteTime, f.Length, MediaKind.Screenshot, game,
-                                     GalleryMetaKey.For(GalleryBase.Shots, shotsDir, f.FullName)));
-        }
-
-        RebuildGameFilter(items.Where(i => i.Kind != MediaKind.Compressed).Select(i => i.Game));
-
-        var search = _search.Trim();
-        var filtered = items
-            .Where(it => _game is null
-                         || (_game.Length == 0 ? it.Game is null && it.Kind != MediaKind.Compressed
-                                               : string.Equals(it.Game, _game, StringComparison.OrdinalIgnoreCase)))
-            .Where(it => _filter switch
-            {
-                Filter.All         => true,
-                Filter.Clips       => it.Kind == MediaKind.Clip,
-                Filter.Recordings  => it.Kind == MediaKind.Recording,
-                Filter.Screenshots => it.Kind == MediaKind.Screenshot,
-                Filter.Compressed  => it.Kind == MediaKind.Compressed,
-                _                  => true
-            })
-            .Where(it => search.Length == 0
-                         || it.FileName.Contains(search, StringComparison.OrdinalIgnoreCase)
-                         || meta.GetNote(it.Key).Contains(search, StringComparison.OrdinalIgnoreCase))
-            .Where(it => !_favOnly || meta.IsFavorite(it.Key))
-            .OrderByDescending(it => it.CreatedAt)
-            .Take(200)
-            .ToList();
-
-        EmptyHint.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-
-        foreach (var it in filtered)
-        {
-            ItemsContainer.Children.Add(BuildRow(it));
-        }
         UpdateMetaWarning();
+        _ = LoadPreviewsAsync(rows, token);
+    }
+
+    private async Task LoadPreviewsAsync(IEnumerable<MediaRow> rows, CancellationToken token)
+    {
+        if (_sharedPreviews is not { } previews) return;
+        try
+        {
+            foreach (var row in rows)
+            {
+                var preview = await Task.Run(() => previews.GetAsync(row.Entry.Identity, token), token);
+                if (!_loads.IsCurrent(token)) return;
+                if (MediaPreviewWindow.DecodeFrame(preview.Png) is { } bitmap)
+                {
+                    row.Thumbnail.Source = bitmap;
+                    row.Badge.Visibility = Visibility.Collapsed;
+                }
+                row.Details.Text = MediaPreviewWindow.FormatDetails(preview.Probe);
+                if (row.Details.Text.Length > 0) row.Details.Visibility = Visibility.Visible;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { Logger.Error("Gallery thumbnail failed", ex); }
     }
 
     /// <summary>
@@ -306,10 +392,12 @@ public partial class ClipsView : UserControl
                 "Notes could not be saved or read — the file is locked or damaged. New entries stay in memory and are saved again on the next refresh. Do not quit before this message is gone.");
     }
 
-    private FrameworkElement BuildRow(MediaEntry it)
+    private sealed record MediaRow(MediaEntry Entry, Border Card, System.Windows.Controls.Image Thumbnail, TextBlock Badge, TextBlock Details);
+
+    private MediaRow BuildRow(MediaEntry it)
     {
         var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // star
@@ -320,7 +408,7 @@ public partial class ClipsView : UserControl
         // Icon / Kind badge
         var iconBg = new Border
         {
-            Width = 32, Height = 32,
+            Width = 106, Height = 64,
             CornerRadius = new CornerRadius(4),
             Background = (Brush)FindResource(it.Kind switch
             {
@@ -334,15 +422,20 @@ public partial class ClipsView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = System.Windows.HorizontalAlignment.Center
         };
-        iconBg.Child = new TextBlock
+        var badge = new TextBlock
         {
-            Text = it.Kind == MediaKind.Screenshot ? "PNG" : it.Kind == MediaKind.Gif ? "GIF" : "MP4",
+            Text = it.FileName[(it.FileName.LastIndexOf('.') + 1)..].ToUpperInvariant(),
             FontSize = 10,
             FontWeight = System.Windows.FontWeights.Bold,
             Foreground = (Brush)System.Windows.Media.Brushes.White,
             HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
+        var thumbnail = new System.Windows.Controls.Image { Stretch = Stretch.Uniform };
+        var imagePanel = new Grid { ClipToBounds = true };
+        imagePanel.Children.Add(badge);
+        imagePanel.Children.Add(thumbnail);
+        iconBg.Child = imagePanel;
         Grid.SetColumn(iconBg, 0);
         grid.Children.Add(iconBg);
 
@@ -352,12 +445,14 @@ public partial class ClipsView : UserControl
         {
             bool hadProblem = App.Host?.GalleryMeta.HasProblem == true;
             var saved = App.Host?.GalleryMeta.SetNote(it.Key, text) ?? false;
+            _notesRevision++;
             UpdateMetaWarning();
             ReloadIfRecovered(hadProblem);
             return saved;
         }, () =>
         {
             App.Host?.GalleryMeta.DiscardNoteEdit(it.Key);   // Esc after a failed save: take the edit back, write nothing
+            _notesRevision++;
             UpdateMetaWarning();
         });
         _titles.Add(title);
@@ -385,6 +480,9 @@ public partial class ClipsView : UserControl
             Text = $"{(it.Game is { } g ? g + "  ·  " : "")}{it.CreatedAt:dd.MM.yyyy HH:mm:ss}  ·  {FormatSize(it.SizeBytes)}",
             Style = (Style)FindResource("MutedStyle")
         });
+
+        var details = new TextBlock { Style = (Style)FindResource("MutedStyle"), Visibility = Visibility.Collapsed };
+        textStack.Children.Add(details);
 
         // Progress / error of a Discord compress of this clip (hidden unless one is running or failed)
         var compressLine = new CompressStatusLine(this,
@@ -434,7 +532,7 @@ public partial class ClipsView : UserControl
             bool now = App.Host.GalleryMeta.IsFavorite(it.Key);
             favBtn.Foreground = (Brush)FindResource(now ? "AccentBrush" : "MutedBrush");
             UpdateMetaWarning();
-            if (_favOnly) Reload(App.Host);
+            if (_favOnly) Reload(App.Host, scan: false);
             else ReloadIfRecovered(hadProblem);
         };
         Grid.SetColumn(favBtn, 3);
@@ -453,7 +551,7 @@ public partial class ClipsView : UserControl
             Padding = new Thickness(10, 5, 10, 5),
             Margin = new Thickness(0, 0, 4, 0)
         };
-        openBtn.Click += (_, _) => OpenFile(it.FilePath);
+        openBtn.Click += (_, _) => OpenPreview(it);
         Grid.SetColumn(openBtn, 5);
         grid.Children.Add(openBtn);
 
@@ -487,11 +585,11 @@ public partial class ClipsView : UserControl
             if (e.OriginalSource is not DependencyObject source) return;
             for (DependencyObject? d = source; d != null; d = ParentOf(d))
             {
-                if (d == card) { OpenFile(it.FilePath); return; }
+                if (d == card) { OpenPreview(it); return; }
                 if (d is System.Windows.Controls.Primitives.ButtonBase or System.Windows.Controls.Primitives.TextBoxBase) return;
             }
         };
-        return card;
+        return new MediaRow(it, card, thumbnail, badge, details);
     }
 
     /// <summary>The per-row "…" menu.</summary>
@@ -507,13 +605,16 @@ public partial class ClipsView : UserControl
         showInFolder.Click += (_, _) => ShowInExplorer(it.FilePath);
         menu.Items.Add(showInFolder);
 
+        var external = new MenuItem { Header = L.T("Extern öffnen", "Open externally") };
+        external.Click += (_, _) => MediaPreviewWindow.OpenExternal(it.FilePath);
+        menu.Items.Add(external);
+
         // Trim: the clip editor (MP4 / MOV videos only; its index reader does not know other containers)
         var trim = new MenuItem { Header = L.T("Schneiden…", "Trim…") };
         ToolTipService.SetShowOnDisabled(trim, true);
-        bool trimmable = it.Kind is not (MediaKind.Gif or MediaKind.Screenshot)
-                         && Path.GetExtension(it.FilePath).ToLowerInvariant() is ".mp4" or ".mov";
+        bool trimmable = it.IsTrimmable;
         trim.IsEnabled = trimmable;
-        trim.ToolTip = trimmable ? null : L.T("Nur MP4-Videos lassen sich schneiden.", "Only MP4 videos can be trimmed.");
+        trim.ToolTip = trimmable ? null : L.T("Nur MP4- und MOV-Videos lassen sich schneiden.", "Only MP4 and MOV videos can be trimmed.");
         trim.Click += (_, _) =>
         {
             if (App.Host is { } host) ClipEditorWindow.Open(host, it.FilePath);
@@ -631,11 +732,10 @@ public partial class ClipsView : UserControl
         return d is ContentElement ce ? ContentOperations.GetParent(ce) : LogicalTreeHelper.GetParent(d);
     }
 
-    private static void OpenFile(string path)
+    private void OpenPreview(MediaEntry entry)
     {
-        if (!File.Exists(path)) return;
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
-        catch (Exception ex) { Logger.Error("OpenFile failed: " + path, ex); }
+        if (App.Host is not { } host || _sharedPreviews is not { } previews) return;
+        MediaPreviewWindow.Open(Window.GetWindow(this), host, entry, previews);
     }
 
     private static void ShowInExplorer(string path)
@@ -657,7 +757,7 @@ public partial class ClipsView : UserControl
         try { Process.Start("explorer.exe", dir); } catch { }
     }
 
-    private static string FormatSize(long bytes)
+    internal static string FormatSize(long bytes)
     {
         if (bytes < 1024) return $"{bytes} B";
         if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
@@ -665,8 +765,4 @@ public partial class ClipsView : UserControl
         return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
     }
 
-    private enum MediaKind { Clip, Recording, Screenshot, Gif, Compressed }
-    /// <param name="Game">Game subfolder name, or null for files directly in the base folder.</param>
-    /// <param name="Key">Identity in GalleryMetaService (base + relative path).</param>
-    private sealed record MediaEntry(string FilePath, string FileName, DateTime CreatedAt, long SizeBytes, MediaKind Kind, string? Game, string Key);
 }

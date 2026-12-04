@@ -23,8 +23,8 @@ public sealed class AutoClickerSettingsTests : IDisposable
     }
 
     [Fact]
-    public void Schema_version_is_12()
-        => Assert.Equal(12, SettingsService.CurrentSchemaVersion);
+    public void Schema_version_includes_offline_defaults_migration()
+        => Assert.Equal(13, SettingsService.CurrentSchemaVersion);
 
     [Fact]
     public void V10_settings_migrate_with_the_default_autoclicker_section()

@@ -29,6 +29,7 @@ public sealed class ManualRecordingService : IDisposable
     private bool _stopRequested;                        // a stop was asked for: the part that ends now ends the recording
 
     public string? CurrentOutputPath { get; private set; }
+    public string? AudioWarning { get; private set; }
     public DateTime? StartedAt { get; private set; }
 
     /// <summary>
@@ -39,6 +40,7 @@ public sealed class ManualRecordingService : IDisposable
                                || (_ffmpeg?.IsRunning ?? false)
                                || Volatile.Read(ref _pending) is not null;
 
+    private string? _sourceFailure;
     public event EventHandler<string>? RecordingStarted;
     /// <summary>Fired once when a recording ends — carries whether the file is usable.</summary>
     public event EventHandler<RecordingResult>? RecordingStopped;
@@ -82,6 +84,7 @@ public sealed class ManualRecordingService : IDisposable
         {
             if (IsRecording) throw new InvalidOperationException("Recording already in progress.");
             _stopRequested = false;
+            _sourceFailure = null;
 
             // Same resolver as the buffer: in Auto mode the recording pins the window
             // that is active at Strg+F9 (occlusion-proof WGC) and STAYS on it until
@@ -129,10 +132,14 @@ public sealed class ManualRecordingService : IDisposable
         // it. If audio init fails, build the ffmpeg command WITHOUT the pipe input
         // so recording still works (silent video).
         _audio = new AudioTrackSet(_settings.Current, plan.SysMode, plan.AudioPid);
+        AudioWarning = null;
+        var sourceAudio = _audio;
+        _audio.SourceFailed += reason => HandleSourceFailure(() => ReferenceEquals(sourceAudio, _audio), reason);
         IReadOnlyList<string>? audioArgs = null;
         if (_audio.HasAnyAudio())
         {
             bool ok = _audio.Start();
+            AudioWarning = _audio.LastError;
             if (ok)
             {
                 audioArgs = _audio.PipeArgs;
@@ -165,8 +172,9 @@ public sealed class ManualRecordingService : IDisposable
                     // Window closed/resized mid-recording: stop gracefully so the
                     // file stays playable up to this point.
                     Logger.Info($"ManualRecording: WGC-Ziel ungültig ({reason}) — Aufnahme wird sauber beendet");
-                    _ = StopAsync();
+                    HandleSourceFailure(() => ReferenceEquals(ownWgcLocal, _wgc), reason);
                 };
+                _wgc.Start();
             }
             catch (Exception ex)
             {
@@ -306,7 +314,7 @@ public sealed class ManualRecordingService : IDisposable
             bool success = fileValid && !noIndex && (stopRequested || code == 0);
             if (success)
             {
-                result = new RecordingResult(path, true, null);
+                result = new RecordingResult(path, true, null, _sourceFailure);
                 action = PartExitAction.Saved;
             }
             else
@@ -444,6 +452,19 @@ public sealed class ManualRecordingService : IDisposable
     }
 
     private DisplayTopology TopologyNow() => (Topology ?? DisplayTopologyCache.Shared).Get();
+
+    private void HandleSourceFailure(Func<bool> current, string reason)
+    {
+        _ = Task.Run(() =>
+        {
+            lock (_gate)
+            {
+                if (_stopRequested || !current() || !IsRecording) return Task.CompletedTask;
+                _sourceFailure = L.T($"Aufnahmequelle ausgefallen: {reason}", $"Capture source failed: {reason}");
+                return StopAsync();
+            }
+        });
+    }
 
     public async Task StopAsync()
     {

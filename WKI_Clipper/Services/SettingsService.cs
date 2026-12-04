@@ -20,13 +20,16 @@ public sealed class SettingsService
     };
 
     /// <summary>Current settings schema version — bump when migrating.</summary>
-    public const int CurrentSchemaVersion = 12;
+    public const int CurrentSchemaVersion = 13;
 
     public string SettingsFilePath { get; }
     /// <summary>Previous version of settings.json, kept by every Save (see <see cref="Save"/>).</summary>
     public string BackupFilePath { get; }
     private string TempFilePath => SettingsFilePath + ".tmp";
     public string AppDataDir { get; }
+    public bool IsFirstRun { get; private set; }
+    public string? PersistenceError { get; private set; }
+    public event EventHandler? PersistenceStatusChanged;
 
     public AppSettings Current { get; private set; } = new();
 
@@ -52,9 +55,12 @@ public sealed class SettingsService
         BackupFilePath = SettingsFilePath + ".bak";
     }
 
-    public AppSettings Load()
+    public AppSettings Load() => Load(createOutputDirectories: true);
+
+    internal AppSettings Load(bool createOutputDirectories)
     {
         bool mainExists = File.Exists(SettingsFilePath);
+        IsFirstRun = !mainExists && !File.Exists(BackupFilePath);
         var loaded = TryRead(SettingsFilePath);
 
         if (loaded == null)
@@ -77,6 +83,7 @@ public sealed class SettingsService
                     ? "Settings: settings.json is unreadable — restored the previous version from settings.json.bak"
                     : "Settings: settings.json is missing — restored the previous version from settings.json.bak");
                 Current = fromBackup;
+                EnsureSections(Current);
                 Save();
             }
             else
@@ -86,7 +93,6 @@ public sealed class SettingsService
                 if (mainExists) Logger.Warn("Settings: settings.json is unreadable and there is no usable backup — starting with defaults");
                 Current = new AppSettings { SchemaVersion = CurrentSchemaVersion };
                 Save();
-                if (!mainExists) return Current;
             }
         }
         else
@@ -98,7 +104,7 @@ public sealed class SettingsService
         if (MigrateIfNeeded(Current))
             Save();
 
-        EnsureOutputDirs();
+        if (createOutputDirectories) EnsureOutputDirs();
         return Current;
     }
 
@@ -108,6 +114,7 @@ public sealed class SettingsService
     /// </summary>
     internal static void EnsureSections(AppSettings s)
     {
+        SettingsNormalization.Ensure(s);
         s.Sounds ??= new SoundSettings();
         s.Sounds.CustomFiles ??= new();
         s.Discord ??= new DiscordCompressSettings();
@@ -336,6 +343,14 @@ public sealed class SettingsService
             Logger.Info("Settings migrated to schema v12: native AutoClicker section ensured (not armed)");
         }
 
+        if (s.SchemaVersion < 13)
+        {
+            // The old shipped channel was not evidence that the user opted into networking.
+            if (string.Equals(s.Chat.Channel?.Trim(), "oskar_blitz", StringComparison.OrdinalIgnoreCase))
+                s.Chat.AutoConnect = false;
+            s.SchemaVersion = 13;
+            changed = true;
+        }
         return changed;
     }
 
@@ -347,6 +362,7 @@ public sealed class SettingsService
     /// </summary>
     public void Save()
     {
+        var oldError = PersistenceError;
         // A failed save must never take the app down (it is called from startup,
         // hotkeys and every settings widget). Log it and keep running with the
         // in-memory settings instead.
@@ -362,12 +378,15 @@ public sealed class SettingsService
                     File.Replace(TempFilePath, SettingsFilePath, BackupFilePath, ignoreMetadataErrors: true);
                 else
                     File.Move(TempFilePath, SettingsFilePath);
+                PersistenceError = null;
             }
         }
         catch (Exception ex)
         {
             Logger.Error("Settings save failed — continuing with in-memory settings", ex);
+            PersistenceError = ex.Message;
         }
+        if (oldError != PersistenceError) PersistenceStatusChanged?.Invoke(this, EventArgs.Empty);
         SettingsChanged?.Invoke(this, Current);
     }
 

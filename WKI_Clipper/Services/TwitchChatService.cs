@@ -41,6 +41,7 @@ public sealed class TwitchChatService : IDisposable
     public event Action<string>? ChannelNotFound;
 
     public bool IsConnected => _connected;
+    public bool IsEnabled => _cts is { IsCancellationRequested: false };
     public string Channel => _joinedChannel;
 
     /// <summary>True when Twitch did not answer the JOIN: the channel does not exist (anymore).</summary>

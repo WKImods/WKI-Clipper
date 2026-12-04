@@ -176,7 +176,8 @@ public sealed class ChatAndMusicTests
         Assert.Equal(SettingsService.CurrentSchemaVersion, s.SchemaVersion);
         Assert.NotNull(s.Chat);
         Assert.NotNull(s.Music);
-        Assert.Equal("oskar_blitz", s.Chat.Channel);
+        Assert.Empty(s.Chat.Channel);
+        Assert.False(s.Chat.AutoConnect);
         var chat = s.Widgets.Widgets.First(w => w.Id == WidgetId.Chat);
         Assert.True(chat.ClickThrough);           // must not eat clicks over a game
         Assert.Contains(s.Widgets.Widgets, w => w.Id == WidgetId.Music);

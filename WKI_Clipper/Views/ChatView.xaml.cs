@@ -43,12 +43,13 @@ public partial class ChatView : UserControl
         if (host is null) return;
 
         ChannelBox.Text = Cfg.Channel;
-        ChannelBox.ToolTip = L.T("Twitch-Kanal (Enter zum Übernehmen)", "Twitch channel (press Enter to apply)");
-        ReconnectBtn.Content = L.T("Neu verbinden", "Reconnect");
+        ChannelBox.ToolTip = L.T("Twitch-Kanal für die nächste Verbindung", "Twitch channel for the next connection");
+        AutoConnectBox.Content = L.T("Beim Start verbinden (Internet)", "Connect on startup (internet)");
         ToastsBox.Content = L.T("Raid-Hinweis", "Raid alert");
         ToastsBox.ToolTip = L.T("Einblendung bei Raids und Sub-Geschenken — auch wenn dieses Fenster zu ist.",
                                 "Popup on raids and gifted subs — even while this window is closed.");
         _syncingUi = true;
+        AutoConnectBox.IsChecked = Cfg.AutoConnect;
         ToastsBox.IsChecked = Cfg.EventToasts;
         _syncingUi = false;
 
@@ -66,7 +67,6 @@ public partial class ChatView : UserControl
         UpdateStatus();
         _statusTick.Start();
 
-        if (!host.Chat.IsConnected && Cfg.AutoConnect) host.Chat.Restart();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -100,6 +100,8 @@ public partial class ChatView : UserControl
     /// </summary>
     private void UpdateStatus()
     {
+        ReconnectBtn.Content = App.Host?.Chat.IsEnabled == true
+            ? L.T("Trennen", "Disconnect") : L.T("Verbinden", "Connect");
         var host = App.Host;
         if (host is null) return;
 
@@ -116,7 +118,9 @@ public partial class ChatView : UserControl
         if (!host.Chat.IsConnected)
         {
             color = Color.FromRgb(0x55, 0x55, 0x55);
-            tip = L.T("Nicht verbunden — versucht es weiter.", "Not connected — keeps retrying.");
+            tip = host.Chat.IsEnabled
+                ? L.T("Verbindung wird hergestellt — Trennen beendet weitere Versuche.", "Connecting — Disconnect stops further attempts.")
+                : L.T("Offline. Erst Verbinden öffnet eine Internetverbindung.", "Offline. Connect opens an internet connection.");
         }
         else if (missing)
         {
@@ -274,11 +278,24 @@ public partial class ChatView : UserControl
 
     private void OnChannelCommit(object sender, RoutedEventArgs e) => CommitChannel();
 
-    private void CommitChannel()
+    private bool CommitChannel()
     {
         var host = App.Host;
-        if (host is null) return;
-        if (ChannelBox.Text.Trim().Length == 0) return;
+        if (host is null) return false;
+        if (ChannelBox.Text.Trim().Length == 0)
+        {
+            if (string.IsNullOrEmpty(Cfg.Channel) && !Cfg.AutoConnect) return false;
+            host.Chat.Stop();
+            Cfg.Channel = "";
+            Cfg.AutoConnect = false;
+            host.Settings.Save();
+            _syncingUi = true;
+            AutoConnectBox.IsChecked = false;
+            _syncingUi = false;
+            Messages.Children.Clear();
+            UpdateStatus();
+            return false;
+        }
         // Names, #name, @name and twitch.tv links all work — a pasted channel URL is the usual case.
         var ch = TwitchChannelName.Normalize(ChannelBox.Text);
         if (ch is null)
@@ -286,20 +303,20 @@ public partial class ChatView : UserControl
             _invalidInputShown = true;
             ShowChannelWarning(L.T("Das ist kein gültiger Twitch-Kanal (3–25 Zeichen: Buchstaben, Ziffern, _) und auch kein twitch.tv-Link.",
                                    "That is not a valid Twitch channel (3–25 characters: letters, digits, _) nor a twitch.tv link."));
-            return;
+            return false;
         }
         _invalidInputShown = false;
         ChannelBox.Text = ch;
         if (string.Equals(ch, Cfg.Channel, StringComparison.OrdinalIgnoreCase))
         {
             UpdateStatus();
-            return;
+            return true;
         }
         Cfg.Channel = ch;
         host.Settings.Save();
-        Messages.Children.Clear();
-        host.Chat.Restart();
+        if (!host.Chat.IsEnabled) Messages.Children.Clear();
         UpdateStatus();
+        return true;
     }
 
     private bool _invalidInputShown;
@@ -310,7 +327,40 @@ public partial class ChatView : UserControl
         if (text is not null) ChannelWarningText.Text = text;
     }
 
-    private void OnReconnect(object sender, RoutedEventArgs e) => App.Host?.Chat.Restart();
+    private void OnReconnect(object sender, RoutedEventArgs e)
+    {
+        var host = App.Host;
+        if (host is null) return;
+        if (host.Chat.IsEnabled)
+        {
+            host.Chat.Stop();
+            Cfg.AutoConnect = false;
+            host.Settings.Save();
+            _syncingUi = true;
+            AutoConnectBox.IsChecked = false;
+            _syncingUi = false;
+        }
+        else
+        {
+            if (!CommitChannel()) return;
+            host.Chat.Restart();
+        }
+        UpdateStatus();
+    }
+
+    private void OnAutoConnectChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingUi || App.Host is not { } host) return;
+        if (AutoConnectBox.IsChecked == true && !CommitChannel())
+        {
+            _syncingUi = true;
+            AutoConnectBox.IsChecked = false;
+            _syncingUi = false;
+            return;
+        }
+        Cfg.AutoConnect = AutoConnectBox.IsChecked == true;
+        host.Settings.Save();
+    }
 
     private void OnToastsChanged(object sender, RoutedEventArgs e)
     {

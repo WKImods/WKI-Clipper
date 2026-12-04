@@ -26,6 +26,17 @@
             <TextBox x:Name="SearchBox" TextChanged="OnSearchChanged" />
         </DockPanel>
 
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="PreviousPage" Padding="10,4" Margin="0,0,8,0" IsEnabled="False" />
+                <Button x:Name="NextPage" Padding="10,4" IsEnabled="False" />
+            </StackPanel>
+            <TextBlock x:Name="CountText" Style="{StaticResource MutedStyle}" VerticalAlignment="Center" />
+        </DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <ComboBox x:Name="SortBox" DockPanel.Dock="Right" MinWidth="135" Margin="8,0,0,0" />
+            <TextBlock x:Name="StorageText" Style="{StaticResource MutedStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+        </DockPanel>
         <!-- Shown while notes/stars cannot be read or saved (file locked, disk problem) -->
         <Border x:Name="MetaWarning" DockPanel.Dock="Top" Visibility="Collapsed"
                 Background="#26E5484D" BorderBrush="{StaticResource DangerBrush}" BorderThickness="1"
@@ -40,7 +51,7 @@
                    Text="Keine Dateien gefunden. Drück F9 für nen Clip oder F10 für nen Screenshot."
                    Margin="0,12,0,0" />
 
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer x:Name="ItemsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="ItemsContainer" />
         </ScrollViewer>
     </DockPanel>

@@ -32,7 +32,7 @@ public sealed class ClickerSettingsTests : IDisposable
     // ---- migration v11 -> v12 ----
 
     [Fact]
-    public void V11_settings_migrate_to_v12_with_default_clicker_settings_not_armed()
+    public void V11_settings_migrate_with_default_clicker_settings_not_armed()
     {
         // A real v11 file has an AutoClicker section without a "Clicker" property.
         var s = JsonSerializer.Deserialize<AppSettings>(
@@ -41,7 +41,7 @@ public sealed class ClickerSettingsTests : IDisposable
         bool changed = SettingsService.MigrateIfNeeded(s);
 
         Assert.True(changed);
-        Assert.Equal(12, s.SchemaVersion);
+        Assert.Equal(SettingsService.CurrentSchemaVersion, s.SchemaVersion);
         Assert.NotNull(s.AutoClicker.Clicker);
         Assert.False(s.AutoClicker.Clicker.Armed);
         Assert.Equal(25, s.AutoClicker.Clicker.ClickSpeed);
@@ -95,7 +95,7 @@ public sealed class ClickerSettingsTests : IDisposable
     {
         // Written by a pre-release build of 0.18.0 that still had a sub-tab that no longer exists; everything else in the section must survive.
         var s = JsonSerializer.Deserialize<AppSettings>(
-            "{\"SchemaVersion\":12,\"AutoClicker\":{\"WarningAcknowledged\":true,\"GamingUtilitiesTab\":\"AutoClicker\"," +
+            "{\"SchemaVersion\":" + SettingsService.CurrentSchemaVersion + ",\"AutoClicker\":{\"WarningAcknowledged\":true,\"GamingUtilitiesTab\":\"AutoClicker\"," +
             "\"Blacklist\":[{\"ExeName\":\"cs2.exe\",\"DisplayName\":\"CS2\"}],\"Clicker\":{\"ClickSpeed\":40,\"SubTab\":\"legacy\"}}}")!;
 
         bool migrated = SettingsService.MigrateIfNeeded(s);

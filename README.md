@@ -22,6 +22,7 @@ drag mode. The UI starts in German; switch to English under Settings → About.<
 | Hotkey | Action |
 |--------|--------|
 | `F9` | Save the last 15 s – 30 min as MP4 (instant replay) |
+| *(unbound)* | Extra clip actions with independently configurable durations (30 s, 60 s and 5 min initially) |
 | `F8` | Save the last seconds as a GIF |
 | `F10` | Screenshot of the active monitor (PNG) |
 | `Ctrl+F9` | Start/stop manual recording |
@@ -32,7 +33,8 @@ drag mode. The UI starts in German; switch to English under Settings → About.<
 | `Ctrl+Alt+R` | Start/stop recording a [mouse pattern](#mouse-patterns) — only while *Mouse patterns ready* is on; set in the AutoClicker tab |
 | *(unbound)* | Spotify play/pause, next, previous · performance overlay on/off · any [shortcut bar](#shortcut-bar) entry (bound in its edit dialog) · each [mouse pattern](#mouse-patterns) (bound on its card) |
 
-All hotkeys are rebindable in Settings → Hotkeys (press-to-bind, with collision checks); the
+All hotkeys are rebindable in Settings → Hotkeys (press-to-bind, with collision checks). Extra clip
+actions use the replay history already available and never increase the buffer's capacity. The
 AutoClicker's own hotkeys are recorded in its tab.
 
 ### Controller
@@ -153,6 +155,11 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
   your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder.
   *Memory (RAM)* and *Disk (hidden buffer folder)* force one or the other.
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
+- **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
+  reserve (8 GiB and 5 GiB by default). These apply to the volume of the configured buffer folder,
+  regardless of where WKI Clipper is installed. Low space or a small cache budget can shorten lookback
+  or stop disk buffering. Save operations check space before writing. RAM remains available and
+  can be preferable when avoiding steady disk writes matters.
 - **Low RAM or disk space:** when free RAM runs low, the RAM lookback is shortened (oldest
   footage first) so the game keeps its memory, and *Automatic* then picks the disk at new
   starts for 7 days — or until you change the storage setting. On disk, a length that does
@@ -189,6 +196,14 @@ and Discord's *Only compress while no game is in the foreground*.
 
 The Gallery widget lists clips, recordings, GIFs and screenshots. The less common actions
 sit in the `…` menu of each row (also on right-click).
+
+- **Browse and preview:** thumbnails, duration, resolution and size load in the background. Page
+  through the complete result set, sort by date or size and see the library's size and free space.
+  Open a clip inside WKI for playback, scrubbing and volume control. Windows codec support determines
+  playback availability. When possible, a still preview and the frame editor remain available.
+- **App volume:** Audio → App volume lists the playback sessions of the selected Windows output.
+  Adjust or mute each session there. Audio → Recording selects which sources are actually captured,
+  including game-only and separate microphone recording.
 
 - **Favourites and notes:** star a file (★) and filter with *Favorites*. A note of up to 500
   characters becomes the row's title and is searched along with the file name; F9 clips with
@@ -539,7 +554,8 @@ DPAPI-encrypted. OBS may start after the clipper — the connection re-establish
   (uptime, bitrate, frames dropped *right now*) with a warning even when the widget is
   closed, and a confirmed start sequence: start scene → stream → replay buffer → countdown
   → target scene, aborting honestly if OBS rejects the start.
-- **Chat:** anonymous read-only Twitch chat — no OAuth, just the channel name (a `twitch.tv`
+- **Chat:** optional anonymous read-only Twitch chat. Enter a channel and choose Connect, or opt in
+  to connecting on startup. A new install starts disconnected. No OAuth, just the channel name (a `twitch.tv`
   link works too). Colours and badges, raids/subs/gifts as highlighted blocks, messages
   addressing you tinted, a pop-up for raids and gifted subs, and a status dot that turns amber
   when the chat goes silent. A renamed or misspelled channel — Twitch gives no answer within

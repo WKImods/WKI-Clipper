@@ -45,6 +45,7 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
     {
         Directory.CreateDirectory(BufferDir);
         _root = Registry.CurrentUser.CreateSubKey(_rootPath);
+        new BufferFolderRecord(_root).AddCreated(BufferDir);
         _settings = new SettingsService(_dir);
         var o = _settings.Current.Output;
         o.BufferFolder = BufferDir;
@@ -191,6 +192,28 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         Assert.False(File.Exists(Path.Combine(BufferDir, "_chapters.txt")));
         Assert.Empty(Directory.GetFiles(ClipsDir, "*.part"));
         Assert.Equal(gen0.Count + gen2.Count, Directory.GetFiles(BufferDir, "seg_*.mp4").Length);
+    }
+
+    [Fact]
+    public async Task An_explicit_clip_action_above_capacity_saves_only_the_active_ring_window()
+    {
+        if (_ffmpeg is null) return;
+        FfRun.GenerateSegments(_ffmpeg, BufferDir, 0, 60, KeyframeMode.ForcedAtSegmentBoundary);
+        var files = FfRun.SegmentsOf(BufferDir, 0);
+        var start = DateTime.UtcNow.AddSeconds(-62);
+        Stamp(files, start);
+        SetState(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", start, null) });
+        var runningRing = RingPlan.Create(30, 1);
+        Field("_runningRing").SetValue(_buffer, runningRing);
+        Field("_epoch").SetValue(_buffer, new BufferEpoch(runningRing, Arma, 0, BufferDir));
+
+        var path = await _buffer.SaveLastAsync(300);
+
+        Assert.NotNull(path);
+        var info = Assert.Single(_saved);
+        Assert.Equal(30, info.RequestedSeconds);
+        Assert.InRange(info.Seconds, 26, 30);
+        Assert.InRange(Math.Abs(ChapterCountAndDuration(Probe(path), out _) - info.Seconds), 0, .1);
     }
 
     [Fact]
@@ -393,6 +416,7 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
     {
         var oldDir = Path.Combine(_dir, "old_buffer");
         Directory.CreateDirectory(oldDir);
+        new BufferFolderRecord(_root).AddCreated(oldDir);
         File.WriteAllBytes(Path.Combine(oldDir, "seg_0_00.mp4"), new byte[2048]);
         File.WriteAllBytes(Path.Combine(oldDir, "_concat_list.txt"), new byte[10]);
         File.WriteAllBytes(Path.Combine(oldDir, "notes.txt"), new byte[10]);
@@ -540,10 +564,31 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
     }
 
     [Fact]
+    public void Prune_can_reclaim_expired_files_without_removing_pinned_inputs_or_the_open_segment()
+    {
+        var pinned = SegFile("seg_0_00.mp4", 600);
+        var expired = SegFile("seg_0_01.mp4", 590);
+        var open = SegFile("seg_0_02.mp4", 580);
+        SetStateWithoutProcess(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", DateTime.UtcNow.AddMinutes(-20), null) });
+        Invoke("TryClaimSave");
+        Field("_diskPins").SetValue(_buffer, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { pinned });
+
+        Invoke("PruneOldSegments");
+
+        Assert.True(File.Exists(pinned));
+        Assert.False(File.Exists(expired));
+        Assert.True(File.Exists(open));
+        Invoke("ReleaseSave");
+        Invoke("PruneOldSegments");
+        Assert.False(File.Exists(pinned));
+    }
+
+    [Fact]
     public void Moving_the_buffer_folder_during_a_save_leaves_the_new_folder_alone_until_the_save_is_over()
     {
         var oldDir = Path.Combine(_dir, "old_buffer");
         Directory.CreateDirectory(oldDir);
+        new BufferFolderRecord(_root).AddCreated(oldDir);
         File.WriteAllBytes(Path.Combine(oldDir, "seg_0_00.mp4"), new byte[2048]);
         new BufferFolderRecord(_root).Write(oldDir);
         var leftover = SegFile("seg_0_00.mp4", 600);   // an old file in the NEW folder
@@ -565,6 +610,7 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
     {
         var oldDir = Path.Combine(_dir, "old_buffer");
         Directory.CreateDirectory(oldDir);
+        new BufferFolderRecord(_root).AddCreated(oldDir);
         File.WriteAllBytes(Path.Combine(oldDir, "seg_0_00.mp4"), new byte[2048]);
         new BufferFolderRecord(_root).Write(oldDir);
         Field("_bufferDir").SetValue(_buffer, BufferDir);
@@ -587,6 +633,7 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
     {
         var oldDir = Path.Combine(_dir, "old_buffer");
         Directory.CreateDirectory(oldDir);
+        new BufferFolderRecord(_root).AddCreated(oldDir);
         File.WriteAllBytes(Path.Combine(oldDir, "seg_3_07.mp4"), new byte[2048]);
         File.WriteAllBytes(Path.Combine(oldDir, "notes.txt"), new byte[10]);
         var record = new BufferFolderRecord(_root);

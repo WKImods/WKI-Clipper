@@ -182,6 +182,9 @@ public partial class App : Application
                 TrayHost.UpdateState(TrayState.Recording, System.IO.Path.GetFileNameWithoutExtension(path));
                 ToastService.Show(Views.ToastKind.Recording, L.T("Aufnahme gestartet", "Recording started"),
                     System.IO.Path.GetFileName(path), durationSeconds: 2.5);
+                if (Host.ManualRecording.AudioWarning is { } audioWarning)
+                    ToastService.Show(Views.ToastKind.Warning, L.T("Audioquelle nicht verfügbar", "Audio source unavailable"),
+                        audioWarning, durationSeconds: 7);
                 ShowRecIndicator();
             };
             Host.ManualRecording.RecordingStopped += (_, result) =>
@@ -219,8 +222,8 @@ public partial class App : Application
 
             if (Host.Settings.Current.ReplayBuffer.Enabled && Host.Settings.Current.Behavior.StartBufferOnLaunch)
             {
-                Logger.Info("Starting replay buffer on launch.");
-                Host.ReplayBuffer.Start();
+                Logger.Info("Starting replay buffer after encoder detection.");
+                _ = Host.StartCaptureOnLaunchAsync();
             }
 
             _widgetHost = new WidgetHost(Host);
@@ -233,6 +236,21 @@ public partial class App : Application
             // Board is opened via hotkey / tray — pinned widgets already restored.
 
             TrayHost.Install(Host, _widgetHost);
+            Host.Settings.PersistenceStatusChanged += (_, _) =>
+            {
+                if (Host.Settings.PersistenceError is not null)
+                    ToastService.Show(Views.ToastKind.Warning,
+                        L.T("Einstellungen nicht gespeichert", "Settings not saved"),
+                        L.T("Änderungen gelten nur bis zum Beenden. Prüfe den AppData-Ordner und versuche erneut zu speichern.",
+                            "Changes only last until exit. Check the AppData folder and try saving again."), durationSeconds: 8);
+            };
+            if (Host.Settings.IsFirstRun)
+            {
+                foreach (var state in Host.Settings.Current.Widgets.Widgets)
+                    state.Visible = state.Id is WidgetId.Capture or WidgetId.Audio or WidgetId.Gallery;
+                Host.Settings.Save();
+                _widgetHost.OpenBoard();
+            }
 
             // Move the first-open cost of the widget board to startup: without this the
             // first Ctrl+Alt+G built every window live, which looked like the overlay
@@ -293,6 +311,12 @@ public partial class App : Application
                 return;
             }
 
+            if (ClipActions.IsAction(action))
+            {
+                await Host.ReplayBuffer.SaveLastAsync(ClipActions.RequestedSeconds(Host.Settings.Current, action));
+                return;
+            }
+
             switch (action)
             {
                 case HotkeyActions.SaveReplay:
@@ -302,13 +326,13 @@ public partial class App : Application
                     await Host.Screenshots.CaptureAsync();
                     break;
                 case HotkeyActions.ToggleRecording:
-                    await Host.ManualRecording.ToggleAsync();
+                    await Host.ToggleRecordingAsync();
                     break;
                 case HotkeyActions.ToggleOverlay:
                     ToggleOverlay();
                     break;
                 case HotkeyActions.ToggleBuffer:
-                    await Host.ReplayBuffer.ToggleAsync();
+                    await Host.ToggleReplayBufferAsync();
                     break;
                 case HotkeyActions.ToggleCrosshair:
                     ToggleCrosshair();

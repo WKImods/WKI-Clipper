@@ -42,7 +42,7 @@ public sealed class ReplayBufferService : IDisposable
     private string _lastBufferDir = "";
     // StartCore runs on every warm restart; the unsafe-folder warning is logged once.
     private bool _bufferFolderWarned;
-    private bool _unknownDriveLogged;
+
 
     // Serializes every lifecycle transition (Start/Stop/Restart).
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
@@ -87,6 +87,8 @@ public sealed class ReplayBufferService : IDisposable
     private CancellationTokenSource? _restartDebounceCts;
     // Reentrancy guard for SaveLastAsync (0 = idle, 1 = saving).
     private int _saving;
+    private readonly object _diskFilesGate = new();
+    private HashSet<string>? _diskPins;
     // Progress of the running clip save (null when none) - the busy text of a second F8/F9 reads it.
     private volatile SaveProgressInfo? _currentSave;
     // When the current generation's ffmpeg started — the stall check needs a grace period.
@@ -114,6 +116,15 @@ public sealed class ReplayBufferService : IDisposable
     private int _lastAnnouncedCap = -1;
     // What the disk ring occupies at the running lookback (status line).
     private long _diskRingBytes;
+    private sealed record SaveReservation(string Volume, long Bytes, string Part, string? Intermediate)
+    {
+        public long RemainingBytes => Math.Max(0, Bytes - OutputLength(Part)
+            - (Intermediate is null ? 0 : OutputLength(Intermediate)));
+    }
+
+    private SaveReservation? _saveReservation;
+    private readonly CaptureRecoveryBudget _sourceRecovery = new();
+    private int _faultedGeneration = -1;
 
     // ---- RAM ring ----
     // The in-memory ring of this session; null while the buffer records to disk. Like the segment files it outlives
@@ -195,6 +206,7 @@ public sealed class ReplayBufferService : IDisposable
     /// handled): no ffmpeg runs for a moment, but the buffer is still on - a toggle turns it off, a manual recording pauses it.
     /// </summary>
     public bool AutoRestartPending => _autoRestartPending || _exitPending;
+    public string? AudioWarning { get; private set; }
 
     /// <summary>
     /// The buffer is on but does not run for a display reason (no monitor the capture reaches, or display-caused exits beyond
@@ -377,7 +389,7 @@ public sealed class ReplayBufferService : IDisposable
         await _lifecycleLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (IsRunning) return;
+            if (_disposeCts.IsCancellationRequested || IsRunning) return;
             if (Suspended) return;
             if (!_settings.Current.ReplayBuffer.Enabled) return;
             _wantedOn = true;
@@ -431,10 +443,13 @@ public sealed class ReplayBufferService : IDisposable
     /// </summary>
     private void ResetHistoryForColdStart()
     {
-        if (Volatile.Read(ref _saving) == 0)
-            ClearBufferDir(_bufferDir);
-        else
-            Logger.Info("ReplayBuffer: a clip is still being written - the old segments are removed after it.");
+        lock (_diskFilesGate)
+        {
+            if (_saving == 0)
+                ClearBufferDir(_bufferDir);
+            else
+                Logger.Info("ReplayBuffer: a clip is still being written - the old segments are removed after it.");
+        }
         CleanStaleClipParts();
         _generation++;
         _sessionStartUtc = DateTime.UtcNow;
@@ -461,12 +476,38 @@ public sealed class ReplayBufferService : IDisposable
     {
         bool wasWaiting = _waitingForDisplay;
         _waitingForDisplay = false;
-        _bufferDir = ResolveBufferDir(warn: true);
+        lock (_diskFilesGate) _bufferDir = ResolveBufferDir(warn: true);
+        if (!SafeCacheLocation(_bufferDir))
+        {
+            BufferError?.Invoke(this, L.T("Unsicherer Pufferpfad. Bitte einen eigenen lokalen Ordner auswählen.",
+                                         "Unsafe cache path. Please select a dedicated local folder."));
+            return;
+        }
+        if (Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+        {
+            lock (_diskFilesGate) _bufferDir = Path.Combine(_bufferDir, "WKI_ReplayCache");
+            if (!SafeCacheLocation(_bufferDir) || Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+            {
+                BufferError?.Invoke(this, L.T("Der Cache-Unterordner ist bereits belegt. Bitte einen anderen Ordner auswählen.",
+                                             "The cache subfolder is already in use. Please select another folder."));
+                return;
+            }
+        }
         // A folder this app creates is its own and may be hidden; a folder the user picked that already exists is not.
         if (!Directory.Exists(_bufferDir))
         {
-            Directory.CreateDirectory(_bufferDir);
-            _record.AddCreated(_bufferDir);
+            try
+            {
+                Directory.CreateDirectory(_bufferDir);
+                _record.AddCreated(_bufferDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warn($"ReplayBuffer: could not create cache folder '{_bufferDir}': {ex.Message}");
+                BufferError?.Invoke(this, L.T("Pufferordner konnte nicht angelegt werden. Prüfe Pfad und Schreibrechte.",
+                                             "Could not create the cache folder. Check the path and write permissions."));
+                return;
+            }
         }
 
         // A moved buffer folder: the new one starts fresh, the old one (gigabytes at 30 minutes) is emptied.
@@ -543,18 +584,19 @@ public sealed class ReplayBufferService : IDisposable
         var ring = CurrentRingPlan();
         _runningRing = ring;
         int segSec = ring.SegmentSeconds;
-        // Wrap = how many segments this run holds: what a save picks, +1 for tail tolerance,
-        // + RingPlan.Reserve so the oldest picked segment is not the next one overwritten.
-        int wrap = ring.Wrap;
         Logger.Info($"ReplayBuffer.Start: gen={_generation}, cold={clearHistory}, video='{plan.VideoLabel}', audio='{plan.AudioLabel}' (output={plan.Source.OutputIndex}, pid={plan.AudioPid?.ToString() ?? "null"}), lookback={DurationText.Format(EffectiveDurationSeconds)}");
 
         // Audio pipe first (named pipe must exist before ffmpeg opens it).
         // If audio init fails, fall back to video-only.
         _audio = new AudioTrackSet(_settings.Current, plan.SysMode, plan.AudioPid);
+        AudioWarning = null;
+        int captureGeneration = _generation;
+        _audio.SourceFailed += reason => SourceFailed(captureGeneration, reason);
         IReadOnlyList<string>? audioArgs = null;
         if (_audio.HasAnyAudio())
         {
             bool ok = _audio.Start();
+            AudioWarning = _audio.LastError;
             if (ok)
             {
                 audioArgs = _audio.PipeArgs;
@@ -589,8 +631,9 @@ public sealed class ReplayBufferService : IDisposable
                     // needs a fixed WxH, so re-resolve + restart (history-
                     // preserving; falls back to monitor if the window is gone).
                     Logger.Info($"ReplayBuffer: WGC-Ziel ungültig ({reason}) — richte neu aus");
-                    RequestRestart();
+                    SourceFailed(captureGeneration, reason);
                 };
+                _wgc.Start();
             }
             catch (Exception ex)
             {
@@ -632,7 +675,7 @@ public sealed class ReplayBufferService : IDisposable
         _epoch = new BufferEpoch(ring, identity, ownGeneration, _bufferDir, memoryMode ? _memory : null);
 
         var args = FFmpegCommandBuilder.Build(settings, _segmentPattern,
-            segmentOutput: true, segmentDurationSec: segSec, segmentWrap: wrap,
+            segmentOutput: true, segmentDurationSec: segSec, segmentWrap: 0,
             audioPipeArgs: audioArgs, source: plan.Source,
             videoInputArgs: videoArgs, keyframes: keyframes, mpegTsPipe: memoryMode);
         Logger.Info("[buffer-ffmpeg] CMD: " + args);
@@ -917,19 +960,23 @@ public sealed class ReplayBufferService : IDisposable
 
         foreach (var folder in cleanup)
         {
+            if (!IsOurFolder(folder) || !SafeCacheLocation(folder))
+            {
+                _record.RemovePending(folder);
+                continue;
+            }
             _record.AddPending(folder);   // before the work: it survives a closed app
             ScheduleOldFolderCleanup(folder);
         }
         if (left.Count == 0) return false;
 
-        if (Volatile.Read(ref _saving) == 0)
+        lock (_diskFilesGate)
         {
-            int cleared = BufferFolderRules.DeleteOwnFiles(_bufferDir);
-            Logger.Info($"ReplayBuffer: buffer folder is now '{_bufferDir}' (was '{string.Join("', '", left)}') - starting fresh, removed {cleared} old file(s) from the new folder");
-        }
-        else
-        {
-            Logger.Info($"ReplayBuffer: buffer folder is now '{_bufferDir}' (was '{string.Join("', '", left)}') - a clip is being written, old files in the new folder are removed after it");
+            if (_saving == 0)
+            {
+                int cleared = ClearBufferDir(_bufferDir);
+                Logger.Info($"ReplayBuffer: buffer folder is now '{_bufferDir}' (was '{string.Join("', '", left)}') - starting fresh, removed {cleared} old file(s) from the new folder");
+            }
         }
         return true;
     }
@@ -943,16 +990,25 @@ public sealed class ReplayBufferService : IDisposable
                 var ct = _disposeCts.Token;
                 // A save still reading from the old folder must finish first, however long a 30-minute clip takes on a
                 // slow disk - giving up after a fixed time would leave gigabytes behind that nothing knows about.
-                while (Volatile.Read(ref _saving) != 0)
-                    await Task.Delay(500, ct).ConfigureAwait(false);
-
-                // The user may have switched back meanwhile - never empty the folder in use.
-                if (!BufferFolderRules.IsDifferentFolder(oldDir, _bufferDir))
+                int n;
+                while (true)
                 {
-                    _record.RemovePending(oldDir);
-                    return;
+                    ct.ThrowIfCancellationRequested();
+                    lock (_diskFilesGate)
+                    {
+                        if (!BufferFolderRules.IsDifferentFolder(oldDir, _bufferDir))
+                        {
+                            _record.RemovePending(oldDir);
+                            return;
+                        }
+                        if (_saving == 0)
+                        {
+                            n = ClearBufferDir(oldDir);
+                            break;
+                        }
+                    }
+                    await Task.Delay(500, ct).ConfigureAwait(false);
                 }
-                int n = BufferFolderRules.DeleteOwnFiles(oldDir);
                 if (BufferFolderRules.HasOwnFiles(oldDir))
                 {
                     Logger.Warn($"ReplayBuffer: the old buffer folder '{oldDir}' still holds files that could not be deleted ({n} removed) - tried again at the next start");
@@ -990,12 +1046,16 @@ public sealed class ReplayBufferService : IDisposable
         long videoBps = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, source);
         long segBytes = DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(segSec, videoBps), observedBps, segSec);
         long required = DiskPlan.RequiredBytes(durationSeconds, segSec, segBytes);
-        if (!DiskProbe.TryGetFreeSpace(dir, out long free, out string drive))
+        if (!DiskProbe.TryGetFreeSpace(dir, out long free, out string drive, out string volume))
             return new DiskForecast(durationSeconds, required, 0, "", false,
-                new DiskDecision(durationSeconds, false, false, required, long.MaxValue));
+                new DiskDecision(0, false, true, required, 0));
 
         // Our own segments in the folder are freed again when pruned - they count as usable.
-        long usable = free + DiskProbe.OwnSegmentBytes(dir);
+        if (!TryOwnedCacheBytes(dir, out long occupied, allowMissing: true))
+            return new DiskForecast(durationSeconds, required, free, drive, false, new DiskDecision(0, false, true, required, 0));
+        var rb = _settings.Current.ReplayBuffer;
+        long usable = DiskPlan.HeadroomBytes +
+            DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
         return new DiskForecast(durationSeconds, required, free, drive, true,
             DiskPlan.Decide(durationSeconds, segSec, segBytes, usable));
     }
@@ -1035,21 +1095,12 @@ public sealed class ReplayBufferService : IDisposable
             g => g.Identity.Stream.StartsWith(prefix, StringComparison.Ordinal), 12));
 
         var f = BuildForecast(_bufferDir, configured, seg, plan.Source, observed);
-        _diskRingBytes = f.RequiredBytes;
-        if (f.Decision.Shortened)
-            _diskRingBytes = f.RequiredBytes * DiskPlan.RingSegments(f.Decision.EffectiveSeconds, seg)
-                             / Math.Max(1, DiskPlan.RingSegments(configured, seg));
+        _diskRingBytes = TryOwnedCacheBytes(_bufferDir, out long usedBytes) ? usedBytes : 0;
         if (!f.Known)
         {
-            // UNC/unknown drive: no way to ask, so no check.
-            if (!_unknownDriveLogged)
-            {
-                _unknownDriveLogged = true;
-                Logger.Info($"ReplayBuffer: free space of '{_bufferDir}' is unknown (network or unavailable drive) - skipping the disk check");
-            }
-            _diskCapSeconds = 0;
-            _diskLimited = false;
-            return true;
+            BufferError?.Invoke(this, L.T("Puffergröße oder freier Speicher unbekannt. Der Festplattenpuffer kann nicht starten.",
+                                         "Cache size or free space is unknown. The disk buffer cannot start."));
+            return false;
         }
 
         var d = f.Decision;
@@ -1059,8 +1110,8 @@ public sealed class ReplayBufferService : IDisposable
             _diskLimited = false;
             Logger.Warn($"ReplayBuffer: not starting - {DiskPlan.FormatBytes(f.FreeBytes)} free on {f.Drive}, even {DurationText.Format(DurationText.MinSeconds)} needs more");
             BufferError?.Invoke(this, L.T(
-                $"Zu wenig Speicher auf {f.Drive} (frei {DiskPlan.FormatBytes(f.FreeBytes)}) — Buffer startet nicht. Platz schaffen oder Buffer-Ordner auf ein anderes Laufwerk legen (Einstellungen → Pfade).",
-                $"Not enough space on {f.Drive} ({DiskPlan.FormatBytes(f.FreeBytes)} free) — the buffer will not start. Free some space or move the buffer folder to another drive (Settings → Paths)."));
+                $"Cachelimit oder freie Speicherreserve auf {f.Drive} reicht für den Festplattenpuffer nicht.",
+                $"Cache limit or free-space reserve on {f.Drive} cannot accommodate the disk buffer."));
             return false;
         }
 
@@ -1072,8 +1123,8 @@ public sealed class ReplayBufferService : IDisposable
             {
                 _lastAnnouncedCap = d.EffectiveSeconds;
                 BufferInfo?.Invoke(this, L.T(
-                    $"Zu wenig Speicher auf {f.Drive} für {DurationText.Format(configured)} Rückblick (braucht ~{DiskPlan.FormatBytes(d.RequiredBytes)}, frei {DiskPlan.FormatBytes(f.FreeBytes)}) — Buffer läuft mit {DurationText.Format(d.EffectiveSeconds)}. Tipp: Buffer-Ordner auf ein Laufwerk mit mehr Platz legen.",
-                    $"Not enough space on {f.Drive} for a {DurationText.Format(configured)} lookback (needs ~{DiskPlan.FormatBytes(d.RequiredBytes)}, {DiskPlan.FormatBytes(f.FreeBytes)} free) — the buffer runs with {DurationText.Format(d.EffectiveSeconds)}. Tip: move the buffer folder to a drive with more space."));
+                    $"Cachelimit und Speicherreserve erlauben {DurationText.Format(d.EffectiveSeconds)} von {DurationText.Format(configured)} Rückblick auf {f.Drive}.",
+                    $"Cache limit and free-space reserve allow {DurationText.Format(d.EffectiveSeconds)} of the requested {DurationText.Format(configured)} lookback on {f.Drive}."));
             }
         }
         else
@@ -1088,6 +1139,20 @@ public sealed class ReplayBufferService : IDisposable
         => !string.IsNullOrWhiteSpace(dir)
            && (!BufferFolderRules.IsDifferentFolder(dir, SettingsService.ExpandPath(PathRules.DefaultBufferFolder))
                || _record.WasCreated(dir));
+
+    private bool TryOwnedCacheBytes(string currentDirectory, out long bytes, bool allowMissing = false)
+    {
+        if (!DiskProbe.TryCacheBytes(currentDirectory, out bytes, allowMissing)) return false;
+        foreach (var oldDir in _record.ReadPending())
+        {
+            if (!BufferFolderRules.IsDifferentFolder(oldDir, currentDirectory) ||
+                !IsOurFolder(oldDir) || !SafeCacheLocation(oldDir)) continue;
+            if (!DiskProbe.TryCacheBytes(oldDir, out long oldBytes, allowMissing: true)) return false;
+            if (oldBytes > long.MaxValue - bytes) return false;
+            bytes += oldBytes;
+        }
+        return true;
+    }
 
     // ---- RAM or disk ----
 
@@ -1261,6 +1326,33 @@ public sealed class ReplayBufferService : IDisposable
         Logger.Info($"RAM buffer: generation {feed.Writer.Generation} read {feed.BytesRead / (1024 * 1024)} MiB, " +
                     $"{feed.Writer.Completed} segments ({feed.Writer.Dropped} dropped), reader CPU {feed.CpuTime.TotalSeconds:0.00} s");
         feed.Dispose();
+    }
+
+    private void SourceFailed(int generation, string reason)
+    {
+        _ = Task.Run(async () =>
+        {
+            await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!_wantedOn || !IsRunning || generation != _generation || _faultedGeneration == generation) return;
+                _faultedGeneration = generation;
+                if (_sourceRecovery.TryTake(DateTime.UtcNow))
+                {
+                    BufferInfo?.Invoke(this, L.T($"Aufnahmequelle ausgefallen, Buffer startet neu: {reason}",
+                                                $"Capture source failed, restarting buffer: {reason}"));
+                    RequestRestart();
+                }
+                else
+                {
+                    _wantedOn = false;
+                    await StopCoreAsync().ConfigureAwait(false);
+                    BufferError?.Invoke(this, L.T($"Buffer nach wiederholten Aufnahmefehlern gestoppt: {reason}",
+                                                 $"Buffer stopped after repeated capture errors: {reason}"));
+                }
+            }
+            finally { _lifecycleLock.Release(); }
+        });
     }
 
     public async Task StopAsync()
@@ -1589,11 +1681,83 @@ public sealed class ReplayBufferService : IDisposable
     /// copy — no re-encoding, instant for short clips, tens of seconds for 30 minutes.
     /// Reentrancy-guarded and stall-bounded (see <see cref="ConcatWatch"/>).
     /// </summary>
-    public async Task<string?> SaveLastAsync()
+    public Task<string?> SaveLastAsync() => SaveLastAsync(null);
+
+    private const long SaveWriteMargin = 4L << 20;
+
+    private bool TryClaimSave()
+    {
+        lock (_diskFilesGate)
+        {
+            if (_saving != 0) return false;
+            Volatile.Write(ref _saving, 1);
+            return true;
+        }
+    }
+
+    private void SetDiskPins(IEnumerable<SegmentCandidate> segments)
+    {
+        lock (_diskFilesGate)
+            _diskPins = segments.Where(s => s.Memory is null).Select(s => s.Path)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private void ReleaseSave()
+    {
+        lock (_diskFilesGate)
+        {
+            Volatile.Write(ref _saveReservation, null);
+            _diskPins = null;
+            Volatile.Write(ref _saving, 0);
+        }
+    }
+
+    private long ReservedOutputBytes(string volume)
+    {
+        var reservation = Volatile.Read(ref _saveReservation);
+        return reservation is not null && string.Equals(reservation.Volume, volume, StringComparison.OrdinalIgnoreCase)
+            ? reservation.RemainingBytes : 0;
+    }
+
+    private bool TryReserveOutput(BufferEpoch epoch, string outputDirectory, string partPath, string? intermediate,
+        long workspace, long maxGifBytes, out long gifLimit)
+    {
+        gifLimit = 0;
+        if (!DiskProbe.TryGetFreeSpace(outputDirectory, out long outputFree, out _, out string outputVolume)) return false;
+        string cacheDirectory = _bufferDir;
+        long allowance = outputFree;
+        if (epoch.Memory is null || IsRunning && _epoch?.Memory is null)
+        {
+            if (!DiskProbe.TryGetFreeSpace(cacheDirectory, out long cacheFree, out _, out string cacheVolume)) return false;
+            var rb = _settings.Current.ReplayBuffer;
+            long writerHeadroom = WriterHeadroom(Math.Max(1, _runningRing.SegmentSeconds));
+            allowance = DiskPlan.OutputWriteAllowance(
+                string.Equals(outputVolume, cacheVolume, StringComparison.OrdinalIgnoreCase),
+                cacheFree, outputFree, rb.MinimumFreeDiskMB, writerHeadroom);
+        }
+        if (maxGifBytes > 0)
+        {
+            gifLimit = Math.Min(maxGifBytes, (allowance - workspace) / 2);
+            if (gifLimit <= SaveWriteMargin) return false;
+            workspace += 2 * gifLimit;
+        }
+        if (allowance < workspace) return false;
+        Volatile.Write(ref _saveReservation, new SaveReservation(outputVolume, workspace, partPath, intermediate));
+        return true;
+    }
+
+    private void ReportSaveSpaceFailure(SaveKind kind)
+    {
+        BufferError?.Invoke(this, L.T("Nicht genug messbarer Speicher für die Ausgabe und ihre Arbeitsdateien.",
+                                     "Not enough measurable space for the output and its working files."));
+        SignalFailed(kind, SaveFailureReason.NoDiskSpace);
+    }
+
+    public async Task<string?> SaveLastAsync(int? durationSeconds)
     {
         // Reentrancy guard: a second F9 while a save is in flight must not kill
         // the running concat (which would corrupt the first clip).
-        if (Interlocked.CompareExchange(ref _saving, 1, 0) != 0)
+        if (!TryClaimSave())
         {
             BufferInfo?.Invoke(this, ClipSavePolicy.BusyMessage(_currentSave, SaveKind.Clip));
             SignalFailed(SaveKind.Clip, SaveFailureReason.Busy);
@@ -1620,10 +1784,21 @@ public sealed class ReplayBufferService : IDisposable
             // Sized from the RUNNING ring: a duration raised a moment ago (restart still pending)
             // must not make this save reach into the overwrite reserve of the old, smaller ring.
             // The game's own F9 length (or the standard one) is read here, on the pressing thread, and capped by the ring.
-            var pressClip = ResolvePressClip();
-            int requested = pressClip.Seconds;
-            Logger.Info("SaveLast: " + PressClipLength.Describe(pressClip));
-            var bufferDir = epoch.BufferDir;
+            int capacity = Math.Min(EffectiveDurationSeconds, epoch.Ring.PickCount * epoch.Ring.SegmentSeconds);
+            int requested;
+            if (durationSeconds is int explicitSeconds)
+            {
+                requested = Math.Clamp(explicitSeconds, 1, Math.Max(1, capacity));
+                if (explicitSeconds > requested)
+                    BufferInfo?.Invoke(this, L.T($"Der laufende Buffer bietet bis zu {requested} s Rückblick.",
+                                                 $"The running buffer offers up to {requested} s of footage."));
+            }
+            else
+            {
+                var pressClip = ResolvePressClip();
+                requested = Math.Min(capacity, pressClip.Seconds);
+                Logger.Info("SaveLast: " + PressClipLength.Describe(pressClip));
+            }
             var nowUtc = DateTime.UtcNow;
             // What is on screen NOW decides the game folder - not what is on screen when the scan is done.
             string? game = ResolveGameAtPress();
@@ -1647,27 +1822,20 @@ public sealed class ReplayBufferService : IDisposable
                 return null;
             }
 
-            // The clip is a full copy of the footage: refuse before writing when the clips drive cannot hold it. From RAM
-            // the footage is written out once more first (temporary .ts next to the clip).
-            var o = _settings.Current.Output;
-            long need = (long)(plan.TotalBytes * 1.02) + 256L * 1024 * 1024 + (fromMemory ? plan.TotalBytes : 0);
-            if (DiskProbe.TryGetFreeSpace(SettingsService.ExpandPath(o.ClipsFolder), out long clipsFree, out string clipsDrive)
-                && clipsFree < need)
-            {
-                BufferError?.Invoke(this, L.T(
-                    $"Zu wenig Speicher auf {clipsDrive} für den Clip (braucht ~{DiskPlan.FormatBytes(need)}, frei {DiskPlan.FormatBytes(clipsFree)}).",
-                    $"Not enough space on {clipsDrive} for the clip (needs ~{DiskPlan.FormatBytes(need)}, {DiskPlan.FormatBytes(clipsFree)} free)."));
-                SignalFailed(SaveKind.Clip, SaveFailureReason.NoDiskSpace);
-                return null;
-            }
-
-            // Every guard passed: from here on the clip is going to be written.
-            SignalStarted(SaveKind.Clip);
-
+            SetDiskPins(plan.Segments);
             var clipsDir = OutputDirectory(game);
             var outputPath = Path.Combine(clipsDir, $"Clip_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4");
             // Written as .part and renamed on success, so the gallery never lists a half-written clip.
             var partPath = ClipOutputFiles.PartPathFor(outputPath);
+            long concatBytes = (long)Math.Ceiling(plan.TotalBytes * 1.10) + SaveWriteMargin;
+            // FinishAsync may copy the whole part if a rename fails.
+            long workspace = 2 * concatBytes + (fromMemory ? plan.TotalBytes : 0) + SaveWriteMargin;
+            if (!TryReserveOutput(epoch, clipsDir, partPath, null, workspace, 0, out _))
+            {
+                ReportSaveSpaceFailure(SaveKind.Clip);
+                return null;
+            }
+            SignalStarted(SaveKind.Clip);
 
             int clipSeconds = (int)Math.Ceiling(plan.TotalDuration.TotalSeconds);
             var startedUtc = DateTime.UtcNow;
@@ -1694,30 +1862,28 @@ public sealed class ReplayBufferService : IDisposable
                 pins = null;
             }
 
-            listPath = fromMemory ? ClipOutputFiles.TempPathFor(outputPath, "list.txt") : Path.Combine(bufferDir, "_concat_list.txt");
-            await WriteHelperFileAsync(listPath, string.Join("\n", ClipStitcher.ConcatListLines(inputs)) + "\n", fromMemory)
+            listPath = ClipOutputFiles.TempPathFor(outputPath, "list.txt");
+            await WriteHelperFileAsync(listPath, string.Join("\n", ClipStitcher.ConcatListLines(inputs)) + "\n", hidden: true)
                 .ConfigureAwait(false);
 
             // Gaps become chapters (ffmetadata is a second ffmpeg input; the concat demuxer has no chapter option).
             string? chapters = null;
             if (plan.Chapters.Count > 0)
             {
-                chaptersPath = fromMemory ? ClipOutputFiles.TempPathFor(outputPath, "chapters.txt") : Path.Combine(bufferDir, "_chapters.txt");
-                await WriteHelperFileAsync(chaptersPath, ClipStitcher.ChapterMetadata(plan.Chapters), fromMemory).ConfigureAwait(false);
+                chaptersPath = ClipOutputFiles.TempPathFor(outputPath, "chapters.txt");
+                await WriteHelperFileAsync(chaptersPath, ClipStitcher.ChapterMetadata(plan.Chapters), hidden: true).ConfigureAwait(false);
                 chapters = chaptersPath;
             }
 
             bool faststart = ClipSavePolicy.UseFaststart(plan.TotalBytes);
             var args = FFmpegCommandBuilder.BuildConcat(listPath, partPath, faststart, chapters, audioVideoOnly: fromMemory);
 
-            // Waits for the concat as long as its output keeps growing, so a hung process
-            // can't block every future save but a slow disk doesn't kill a good clip. Also aborts
-            // a copy slower than the recording (the muxer would overwrite segments still unread) - not from RAM: the
-            // copies on disk are the save's own. The mp4 comes out a few percent smaller than the .ts input.
+            // Pinned disk segments cannot be reused or pruned. A slow copy may proceed
+            // while it keeps making progress within the save deadline.
             long expectedBytes = fromMemory ? (long)(plan.TotalBytes * 0.97) : plan.TotalBytes;
-            var expected = new ConcatExpectation(expectedBytes,
-                fromMemory ? 0 : plan.TotalBytes / Math.Max(1.0, plan.TotalDuration.TotalSeconds));
+            var expected = new ConcatExpectation(expectedBytes, 0);
             var run = await RunWatchedFfmpegAsync(args, partPath, clipSeconds, expected: expected,
+                byteLimit: concatBytes,
                 onOutputLength: len =>
                 {
                     double fraction = ClipSavePolicy.Fraction(len, expectedBytes);
@@ -1729,6 +1895,12 @@ public sealed class ReplayBufferService : IDisposable
                     SignalProgress(info);
                 }).ConfigureAwait(false);
 
+            if (run.SpaceLimit)
+            {
+                ClipOutputFiles.Discard(partPath);
+                ReportSaveSpaceFailure(SaveKind.Clip);
+                return null;
+            }
             if (run.AbortedBy is { } why)
             {
                 ClipOutputFiles.Discard(partPath);
@@ -1783,7 +1955,7 @@ public sealed class ReplayBufferService : IDisposable
             pins?.Dispose();
             DeleteTemps(temps);
             _currentSave = null;
-            Interlocked.Exchange(ref _saving, 0);
+            ReleaseSave();
             PruneAfterSave();
         }
     }
@@ -1994,7 +2166,8 @@ public sealed class ReplayBufferService : IDisposable
         if (epoch.Memory is not null)
             throw new InvalidOperationException("RAM epochs are collected with CollectCompleteMemory");
         var files = new DirectoryInfo(epoch.BufferDir).EnumerateFiles("seg_*.mp4")
-            .Where(fi => fi.Length > 1024
+            .Where(fi => (fi.Attributes & FileAttributes.ReparsePoint) == 0
+                         && fi.Length > 1024
                          && fi.LastWriteTimeUtc >= _sessionStartUtc
                          && IsCurrentIdentity(fi.Name, epoch.Identity))
             .OrderBy(fi => fi.LastWriteTimeUtc)
@@ -2137,7 +2310,7 @@ public sealed class ReplayBufferService : IDisposable
     /// </summary>
     public async Task<string?> SaveGifAsync()
     {
-        if (Interlocked.CompareExchange(ref _saving, 1, 0) != 0)
+        if (!TryClaimSave())
         {
             BufferInfo?.Invoke(this, ClipSavePolicy.BusyMessage(_currentSave, SaveKind.Gif));
             SignalFailed(SaveKind.Gif, SaveFailureReason.Busy);
@@ -2164,7 +2337,6 @@ public sealed class ReplayBufferService : IDisposable
             // +1 so the trim has enough material; never more than the ring hands out, or the
             // oldest segment would sit inside the overwrite reserve.
             int neededSegments = ring.ClampPick((int)Math.Ceiling((double)gifSec / segSec) + 1);
-            var bufferDir = epoch.BufferDir;
             var nowUtc = DateTime.UtcNow;
             string? game = ResolveGameAtPress();
 
@@ -2184,38 +2356,44 @@ public sealed class ReplayBufferService : IDisposable
                 return null;
             }
 
-            SignalStarted(SaveKind.Gif);
-
+            SetDiskPins(pick);
             var clipsDir = OutputDirectory(game);
             var outputPath = Path.Combine(clipsDir, $"Gif_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.gif");
             var partPath = ClipOutputFiles.PartPathFor(outputPath);
+            tempMp4 = ClipOutputFiles.TempPathFor(outputPath, "src");
+            listPath = ClipOutputFiles.TempPathFor(outputPath, "list.txt");
+            bool fromMemory = epoch.Memory is not null;
+            long inputBytes = pick.Sum(f => f.Bytes);
+            long concatBytes = (long)Math.Ceiling(inputBytes * 1.10) + SaveWriteMargin;
+            long workspace = concatBytes + (fromMemory ? inputBytes : 0) + SaveWriteMargin;
+            if (!TryReserveOutput(epoch, clipsDir, partPath, tempMp4, workspace, 1L << 30, out long gifLimit))
+            {
+                ReportSaveSpaceFailure(SaveKind.Gif);
+                return null;
+            }
+            SignalStarted(SaveKind.Gif);
 
             // 1) concat the covering segments into a temp mp4 (stream copy, instant). From RAM the segments are written
             //    out first, like for a clip, and every helper file sits next to the GIF (hidden, deleted afterwards).
-            bool fromMemory = epoch.Memory is not null;
+            IReadOnlyList<SegmentCandidate> inputs = pick;
             if (fromMemory)
             {
-                var runs = await MemoryClipMaterializer.MaterializeAsync(pick,
+                inputs = await MemoryClipMaterializer.MaterializeAsync(pick,
                     r => ClipOutputFiles.TempPathFor(outputPath, $"{r}.ts"), temps, null, _disposeCts.Token).ConfigureAwait(false);
                 pins?.Dispose();
                 pins = null;
-                tempMp4 = ClipOutputFiles.TempPathFor(outputPath, "src");
-                listPath = ClipOutputFiles.TempPathFor(outputPath, "list.txt");
-                await WriteHelperFileAsync(listPath, string.Join("\n", ClipStitcher.ConcatListLines(runs)) + "\n", hidden: true)
-                    .ConfigureAwait(false);
             }
-            else
-            {
-                tempMp4 = Path.Combine(bufferDir, "_gif_src.mp4");
-                listPath = Path.Combine(bufferDir, "_gif_list.txt");
-                await File.WriteAllLinesAsync(listPath,
-                    pick.Select(c => $"file '{c.Path.Replace("'", @"'\''")}'")).ConfigureAwait(false);
-            }
+            await WriteHelperFileAsync(listPath, string.Join("\n", ClipStitcher.ConcatListLines(inputs)) + "\n", hidden: true)
+                .ConfigureAwait(false);
             var concat = await RunWatchedFfmpegAsync(FFmpegCommandBuilder.BuildConcat(listPath, tempMp4, audioVideoOnly: fromMemory),
-                tempMp4, pick.Count * segSec,
-                expected: fromMemory ? null : ConcatExpectation.FromSegments(pick.Select(f => f.Bytes).ToList(), segSec)).ConfigureAwait(false);
+                tempMp4, pick.Count * segSec, expected: new ConcatExpectation(inputBytes, 0), byteLimit: concatBytes).ConfigureAwait(false);
             if (!concat.Succeeded || !File.Exists(tempMp4))
             {
+                if (concat.SpaceLimit)
+                {
+                    ReportSaveSpaceFailure(SaveKind.Gif);
+                    return null;
+                }
                 if (concat.AbortedBy is { } concatWhy)
                     Logger.Warn($"SaveGif: concat aborted ({concatWhy}) — GIF not created.");
                 BufferError?.Invoke(this, L.T("GIF-Erstellung fehlgeschlagen (Concat).", "GIF creation failed (concat)."));
@@ -2228,7 +2406,13 @@ public sealed class ReplayBufferService : IDisposable
             // 20 s stall rule would kill a healthy encode, only the absolute cap applies here.
             var encode = await RunWatchedFfmpegAsync(
                 FFmpegCommandBuilder.BuildGif(tempMp4, partPath, gifSec, g.Framerate, g.Width),
-                partPath, gifSec, stallLimit: ConcatWatch.SafetyCap(gifSec)).ConfigureAwait(false);
+                partPath, gifSec, stallLimit: ConcatWatch.SafetyCap(gifSec), byteLimit: gifLimit).ConfigureAwait(false);
+            if (encode.SpaceLimit)
+            {
+                ClipOutputFiles.Discard(partPath);
+                ReportSaveSpaceFailure(SaveKind.Gif);
+                return null;
+            }
             if (encode.AbortedBy is { } why)
             {
                 ClipOutputFiles.Discard(partPath);
@@ -2268,7 +2452,7 @@ public sealed class ReplayBufferService : IDisposable
             try { if (tempMp4 != null && File.Exists(tempMp4)) File.Delete(tempMp4); } catch { }
             pins?.Dispose();
             DeleteTemps(temps);
-            Interlocked.Exchange(ref _saving, 0);
+            ReleaseSave();
             PruneAfterSave();
         }
     }
@@ -2277,9 +2461,9 @@ public sealed class ReplayBufferService : IDisposable
     internal string? FfmpegPathOverride { get; set; }
 
     /// <summary>Outcome of <see cref="RunWatchedFfmpegAsync"/>. AbortedBy is set when we killed ffmpeg.</summary>
-    private readonly record struct WatchedRun(int ExitCode, ConcatVerdict? AbortedBy)
+    private readonly record struct WatchedRun(int ExitCode, ConcatVerdict? AbortedBy, bool SpaceLimit = false)
     {
-        public bool Succeeded => AbortedBy is null && ExitCode == 0;
+        public bool Succeeded => AbortedBy is null && !SpaceLimit && ExitCode == 0;
     }
 
     /// <summary>
@@ -2289,8 +2473,17 @@ public sealed class ReplayBufferService : IDisposable
     /// <paramref name="onOutputLength"/> gets the sampled output size once per poll (progress).
     /// </summary>
     private async Task<WatchedRun> RunWatchedFfmpegAsync(string args, string outputPath, int clipSeconds,
-        TimeSpan? stallLimit = null, ConcatExpectation? expected = null, Action<long>? onOutputLength = null)
+        TimeSpan? stallLimit = null, ConcatExpectation? expected = null, Action<long>? onOutputLength = null,
+        long byteLimit = 0)
     {
+        // FFmpeg can cross -fs by one packet and still return success. Leave space
+        // for its final packet/trailer and discard output which may have been truncated.
+        long muxLimit = byteLimit > 0 ? byteLimit - SaveWriteMargin / 2 : 0;
+        if (muxLimit > 0)
+        {
+            int outputArg = args.LastIndexOf($"\"{outputPath}\"", StringComparison.Ordinal);
+            args = args.Insert(outputArg, $"-fs {muxLimit} ");
+        }
         _concatFfmpeg?.Dispose();
         _concatFfmpeg = new FFmpegService(FfmpegPathOverride);
         if (!_concatFfmpeg.IsAvailable()) return new WatchedRun(-1, null);
@@ -2303,7 +2496,8 @@ public sealed class ReplayBufferService : IDisposable
         {
             var done = await Task.WhenAny(tcs.Task, Task.Delay(ConcatWatch.PollInterval)).ConfigureAwait(false);
             if (done == tcs.Task)
-                return new WatchedRun(await tcs.Task.ConfigureAwait(false), null);
+                return new WatchedRun(await tcs.Task.ConfigureAwait(false), null,
+                    muxLimit > 0 && OutputLength(outputPath) >= muxLimit);
 
             long length = OutputLength(outputPath);
             if (onOutputLength is not null)
@@ -2366,7 +2560,8 @@ public sealed class ReplayBufferService : IDisposable
                     }
                     else
                     {
-                        SegmentVisibility.Apply(epoch.BufferDir, epoch.Generation, epoch.Ring.Wrap, epoch.Ring.SegmentSeconds);
+                        PruneOldSegments();
+                        if (await GuardDiskAsync(epoch, token).ConfigureAwait(false)) return;
                     }
                 }
                 catch (OperationCanceledException) { return; }
@@ -2480,8 +2675,6 @@ public sealed class ReplayBufferService : IDisposable
                     if (_epoch?.Memory is not null) continue;
 
                     // A 30-minute ring is gigabytes: watch the drive, not just the ring.
-                    if (await GuardDiskAsync().ConfigureAwait(false)) return;
-
                     long total = 0, largest = 0;
                     int count = 0;
                     foreach (var f in Directory.EnumerateFiles(_bufferDir, "seg_*.mp4"))
@@ -2525,47 +2718,47 @@ public sealed class ReplayBufferService : IDisposable
         BufferError?.Invoke(this, FullDiskMessage(drive));
     }
 
-    /// <summary>
-    /// Runtime disk guard, once per watchdog tick. Critical free space stops the buffer; low free space shortens
-    /// the lookback to what still fits and restarts (the warm restart prunes with the smaller window). The decision
-    /// uses the OBSERVED segment size, so an underestimated bitrate cannot loop shrink→same cap.
-    /// Returns true when it stopped or restarted the buffer (the watchdog then ends).
-    /// </summary>
-    private async Task<bool> GuardDiskAsync()
+    // Account for the next poll and the five-second graceful FFmpeg stop.
+    private long WriterHeadroom(int segmentSeconds)
     {
-        if (!DiskProbe.TryGetFreeSpace(_bufferDir, out long free, out string drive)) return false;
+        long bitRate = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source);
+        long estimated = DiskPlan.EstimateSegmentBytes(segmentSeconds, bitRate);
+        long observed = DiskPlan.SegmentBytes(estimated,
+            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == _generation, 12)), segmentSeconds);
+        int seconds = Math.Max(8, 2 * segmentSeconds);
+        return (long)Math.Ceiling(observed * ((double)seconds / segmentSeconds)) + SaveWriteMargin;
+    }
 
-        if (free < DiskPlan.CriticalBytes)
+    private async Task<bool> GuardDiskAsync(BufferEpoch epoch, CancellationToken token)
+    {
+        var rb = _settings.Current.ReplayBuffer;
+        bool measured = DiskProbe.TryGetFreeSpace(epoch.BufferDir, out long free, out _, out string volume);
+        measured = TryOwnedCacheBytes(epoch.BufferDir, out long occupied) && measured;
+        if (measured)
         {
-            await StopForFullDiskAsync(drive).ConfigureAwait(false);
+            Interlocked.Exchange(ref _diskRingBytes, occupied);
+            long allowance = DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied,
+                rb.MaxDiskMB, rb.MinimumFreeDiskMB);
+            if (allowance >= WriterHeadroom(Math.Max(1, epoch.Ring.SegmentSeconds))) return false;
+        }
+
+        await _lifecycleLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (token.IsCancellationRequested || !ReferenceEquals(epoch, _epoch) || !IsRunning) return true;
+            CancelDebounce();
+            _wantedOn = _autoRestartPending = _waitingForDisplay = false;
+            await StopCoreAsync().ConfigureAwait(false);
+            _storage = null;
+            _storageKey = null;
+            BufferError?.Invoke(this, measured
+                ? L.T("Festplattenpuffer gestoppt: Cachelimit oder Speicherreserve erreicht.",
+                      "Disk buffer stopped: cache limit or free-space reserve reached.")
+                : L.T("Festplattenpuffer gestoppt: Speicherplatz unbekannt.",
+                      "Disk buffer stopped: space could not be measured."));
             return true;
         }
-        if (free >= DiskPlan.LowSpaceBytes) return false;
-
-        int seg = Math.Max(1, _runningRing.SegmentSeconds);
-        int current = EffectiveDurationSeconds;
-        int gen = _generation;
-        long videoBps = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source);
-        long segBytes = DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(seg, videoBps),
-            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == gen, 12)), seg);
-        var d = DiskPlan.Decide(current, seg, segBytes, free + DiskProbe.OwnSegmentBytes(_bufferDir));
-
-        if (d.CannotStart)
-        {
-            await StopForFullDiskAsync(drive).ConfigureAwait(false);
-            return true;
-        }
-        if (d.EffectiveSeconds >= current) return false;
-
-        _diskCapSeconds = d.EffectiveSeconds;
-        _diskLimited = true;
-        _lastAnnouncedCap = d.EffectiveSeconds;
-        Logger.Warn($"Replay buffer: only {DiskPlan.FormatBytes(free)} free on {drive} - shortening the lookback to {DurationText.Format(d.EffectiveSeconds)}.");
-        BufferInfo?.Invoke(this, L.T(
-            $"Wenig Speicher auf {drive} — Rückblick auf {DurationText.Format(d.EffectiveSeconds)} gekürzt (frei {DiskPlan.FormatBytes(free)}).",
-            $"Low space on {drive} — lookback shortened to {DurationText.Format(d.EffectiveSeconds)} ({DiskPlan.FormatBytes(free)} free)."));
-        await RestartIfRunningAsync().ConfigureAwait(false);
-        return true;
+        finally { _lifecycleLock.Release(); }
     }
 
     /// <summary>
@@ -2583,13 +2776,26 @@ public sealed class ReplayBufferService : IDisposable
                 _generation, memIdentity, _generations, User32.IsWindow);
             mem.Prune(s => SegmentRetention.ShouldDelete(s.Generation, s.EndUtc, memCtx));
         }
-        if (string.IsNullOrEmpty(_bufferDir)) return;
-        // A save's concat opens its input files one after another; deleting one it has not
-        // reached yet (the settings were shortened meanwhile) would break or splice the clip.
-        if (Volatile.Read(ref _saving) != 0) return;
+        lock (_diskFilesGate) PruneDiskFiles();
+    }
+
+    // Called with _diskFilesGate held. Before selection all disk files are pinned;
+    // afterwards only the files passed to the save's concat remain pinned.
+    private void PruneDiskFiles()
+    {
+        string directory = _bufferDir;
+        if (string.IsNullOrEmpty(directory) || (_saving != 0 && _diskPins is null)
+            || !IsOurFolder(directory) || !SafeCacheLocation(directory)) return;
         try
         {
-            var files = new DirectoryInfo(_bufferDir).EnumerateFiles("seg_*.mp4").ToList();
+            var files = new DirectoryInfo(directory).EnumerateFiles("seg_*.mp4")
+                .Where(fi => SegmentName.TryParse(fi.Name, out _, out _) && (fi.Attributes & FileAttributes.ReparsePoint) == 0).ToList();
+            int currentGeneration = _generation;
+            var open = files
+                .Select(fi => (File: fi, Parsed: SegmentName.TryParse(fi.Name, out int gen, out int index), Generation: gen, Index: index))
+                .Where(slot => slot.Parsed && slot.Generation == currentGeneration)
+                .OrderByDescending(slot => slot.Index).Select(slot => slot.File).FirstOrDefault();
+            var protectedFiles = _diskPins;
             var deleted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             if (_currentIdentity is { } identity)
@@ -2599,6 +2805,7 @@ public sealed class ReplayBufferService : IDisposable
                     _generation, identity, _generations, User32.IsWindow);
                 foreach (var fi in files)
                 {
+                    if (fi == open || protectedFiles?.Contains(fi.FullName) == true) continue;
                     if (!SegmentRetention.ShouldDelete(new SegmentFileFacts(fi.Name, fi.LastWriteTimeUtc), ctx)) continue;
                     try { fi.Delete(); deleted.Add(fi.FullName); } catch { }
                 }
@@ -2610,6 +2817,7 @@ public sealed class ReplayBufferService : IDisposable
                                     .OrderByDescending(f => f.LastWriteTimeUtc)
                                     .Skip(keep))
             {
+                if (fi == open || protectedFiles?.Contains(fi.FullName) == true) continue;
                 try { fi.Delete(); } catch { }
             }
         }
@@ -2662,7 +2870,16 @@ public sealed class ReplayBufferService : IDisposable
         });
     }
 
-    private static void ClearBufferDir(string dir) => BufferFolderRules.DeleteOwnFiles(dir);
+    private bool SafeCacheLocation(string dir)
+    {
+        var output = _settings.Current.Output;
+        return PathRules.BufferFolderProblem(dir, PathRules.InstallDirectory) == FolderProblem.None
+            && !PathRules.IsUnsafeBufferFolder(dir, output.ClipsFolder, output.ScreenshotsFolder)
+            && DiskProbe.NoReparseAncestors(dir);
+    }
+
+    private int ClearBufferDir(string dir) => IsOurFolder(dir) && SafeCacheLocation(dir)
+        ? BufferFolderRules.DeleteOwnFiles(dir) : 0;
 
     public void Dispose()
     {

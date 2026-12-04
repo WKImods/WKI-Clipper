@@ -41,13 +41,16 @@ public sealed class AppSettings
     /// </summary>
     public Dictionary<string, GameProfile> GameProfiles { get; set; } = new();
 
-    private static Dictionary<string, HotkeyBinding> HotkeyDefaults() => new()
+    internal static Dictionary<string, HotkeyBinding> HotkeyDefaults() => new()
     {
         // Spotify control is opt-in: Key = 0 means "not bound" (bind in the hotkey tab).
         [HotkeyActions.SpotifyPlayPause] = new HotkeyBinding(),
         [HotkeyActions.SpotifyNext]      = new HotkeyBinding(),
         [HotkeyActions.SpotifyPrevious]  = new HotkeyBinding(),
         [HotkeyActions.TogglePerfOverlay] = new HotkeyBinding(),
+        [HotkeyActions.SaveReplayShort] = new HotkeyBinding(),
+        [HotkeyActions.SaveReplayMedium] = new HotkeyBinding(),
+        [HotkeyActions.SaveReplayLong] = new HotkeyBinding(),
         [HotkeyActions.SaveReplay]      = new HotkeyBinding { Modifiers = 0,                                Key = 0x78 }, // F9
         [HotkeyActions.Screenshot]      = new HotkeyBinding { Modifiers = 0,                                Key = 0x79 }, // F10
         [HotkeyActions.ToggleRecording] = new HotkeyBinding { Modifiers = HotkeyModifier.Control,           Key = 0x78 }, // Ctrl+F9
@@ -61,6 +64,9 @@ public sealed class AppSettings
 public static class HotkeyActions
 {
     public const string SaveReplay = "SaveReplay";
+    public const string SaveReplayShort = "SaveReplayShort";
+    public const string SaveReplayMedium = "SaveReplayMedium";
+    public const string SaveReplayLong = "SaveReplayLong";
     public const string Screenshot = "Screenshot";
     public const string ToggleRecording = "ToggleRecording";
     public const string ToggleOverlay = "ToggleOverlay";
@@ -295,6 +301,20 @@ public sealed class ReplayBufferSettings
     /// Other values are clamped to 256..16384.
     /// </summary>
     public int MaxMemoryMB { get; set; }
+
+    /// <summary>Maximum owned disk-cache footprint in MiB, independent of free-space reserve.</summary>
+    public int MaxDiskMB { get; set; } = 8192;
+
+    /// <summary>Free space to preserve on the buffer volume in MiB.</summary>
+    public int MinimumFreeDiskMB { get; set; } = 5120;
+
+    /// <summary>Per-action save lengths; these never influence the ring's capacity.</summary>
+    public Dictionary<string, int> ClipActionSeconds { get; set; } = new()
+    {
+        [HotkeyActions.SaveReplayShort] = 30,
+        [HotkeyActions.SaveReplayMedium] = 60,
+        [HotkeyActions.SaveReplayLong] = 300
+    };
 }
 
 public sealed class OutputSettings
@@ -351,11 +371,11 @@ public sealed class StreamingSettings
 public sealed class ChatSettings
 {
     /// <summary>Twitch channel to read, without the leading '#'.</summary>
-    public string Channel { get; set; } = "oskar_blitz";
+    public string Channel { get; set; } = "";
     public int MaxMessages { get; set; } = 200;
     public double FontSize { get; set; } = 13;
     /// <summary>Connect on app start (the service reconnects on its own if Twitch is down).</summary>
-    public bool AutoConnect { get; set; } = true;
+    public bool AutoConnect { get; set; }
     /// <summary>
     /// Toast on raids and gifted subs, so they are not missed while the chat widget is
     /// closed. Deliberately limited to those two — a toast per regular sub or message
@@ -370,7 +390,7 @@ public sealed class ChatSettings
 /// </summary>
 public sealed class MusicSettings
 {
-    public string Folder { get; set; } = @"D:\Desktop\Stream\Musik";
+    public string Folder { get; set; } = "";
     /// <summary>MMDevice id of the stream output (VB-Cable). null = system default.</summary>
     public string? OutputDeviceId { get; set; }
     /// <summary>Second output so you hear the music yourself.</summary>

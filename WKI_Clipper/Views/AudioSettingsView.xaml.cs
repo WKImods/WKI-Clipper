@@ -36,34 +36,51 @@ public partial class AudioSettingsView : UserControl
     public AudioSettingsView()
     {
         InitializeComponent();
+        RecordingTab.Content = L.T("Aufnahme", "Recording");
+        PlaybackTab.Content = L.T("App-Lautstärke", "App volume");
+        RecordingTab.IsChecked = true;
+        RecordingPanel.IsVisibleChanged += (_, _) => UpdateMeterVisibility();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (RowsContainer.Children.Count > 0)
-        {
-            StartMeter();
-            return;
-        }
         var host = App.Host;
         if (host is null) return;
 
-        SubheadingText.Text = L.T(
-            "Mikrofon + System-Sound werden direkt via WASAPI in der App gecapturet — kein Stereo-Mix oder VB-CABLE nötig.",
-            "Microphone + system sound are captured in-app via WASAPI — no Stereo Mix or VB-CABLE needed.");
+        if (RowsContainer.Children.Count == 0)
+        {
+            SubheadingText.Text = L.T(
+                "Wähle die Tonquellen für deine Clips. Windows-Wiedergabelautstärken findest du unter App-Lautstärke.",
+                "Choose the audio sources for your clips. Use App volume to adjust Windows playback levels.");
 
-        _enumerator = new MMDeviceEnumerator();
+            RowsContainer.Children.Add(BuildMicCard(host));
+            RowsContainer.Children.Add(BuildSysCard(host));
+            RowsContainer.Children.Add(BuildSeparateTrackCard(host));
+            RowsContainer.Children.Add(BuildSyncCard(host));
+            RowsContainer.Children.Add(BuildGameAudioCard(host));
+            RowsContainer.Children.Add(BuildSoundCuesCard(host));
+        }
 
-        RowsContainer.Children.Add(BuildMicCard(host));
-        RowsContainer.Children.Add(BuildSysCard(host));
-        RowsContainer.Children.Add(BuildSeparateTrackCard(host));
-        RowsContainer.Children.Add(BuildSyncCard(host));
-        RowsContainer.Children.Add(BuildGameAudioCard(host));
-        RowsContainer.Children.Add(BuildSoundCuesCard(host));
+        UpdateMeterVisibility();
+    }
 
-        StartMeter();
+    private void OnAudioTab(object sender, RoutedEventArgs e)
+    {
+        bool playback = PlaybackTab.IsChecked == true;
+        if (playback && PlaybackPanel.Content is null)
+            PlaybackPanel.Content = new SystemAudioMixerView();
+        RecordingPanel.Visibility = playback ? Visibility.Collapsed : Visibility.Visible;
+        PlaybackPanel.Visibility = playback ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateMeterVisibility()
+    {
+        if (IsLoaded && RecordingPanel.IsVisible && RowsContainer.Children.Count > 0)
+            StartMeter();
+        else
+            StopMeter();
     }
 
     // ---- sound cues ----
@@ -647,6 +664,7 @@ public partial class AudioSettingsView : UserControl
     private void StartMeter()
     {
         if (_meterTimer != null) return;
+        _enumerator = new MMDeviceEnumerator();
         _meterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         _meterTimer.Tick += (_, _) => UpdateMeters();
         _meterTimer.Start();
@@ -656,6 +674,8 @@ public partial class AudioSettingsView : UserControl
     {
         _meterTimer?.Stop();
         _meterTimer = null;
+        _micDevice?.Dispose();
+        _sysDevice?.Dispose();
         _micDevice = null;
         _sysDevice = null;
         _enumerator?.Dispose();
@@ -708,7 +728,10 @@ public partial class AudioSettingsView : UserControl
         try
         {
             foreach (var d in e.EnumerateAudioEndPoints(flow, DeviceState.Active))
+            {
                 if (d.ID == info.Id) return d;
+                d.Dispose();
+            }
         }
         catch { }
         return null;
@@ -768,6 +791,7 @@ public partial class AudioSettingsView : UserControl
             {
                 host.Settings.Current.Audio.MicDeviceId = d.Id;
                 host.Settings.Save();
+                _micDevice?.Dispose();
                 _micDevice = null; // force refresh
                 host.ReplayBuffer.RequestRestart();
             }
@@ -846,6 +870,7 @@ public partial class AudioSettingsView : UserControl
             {
                 host.Settings.Current.Audio.SystemDeviceId = d.Id;
                 host.Settings.Save();
+                _sysDevice?.Dispose();
                 _sysDevice = null;
                 host.ReplayBuffer.RequestRestart();
             }

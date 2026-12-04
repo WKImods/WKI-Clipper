@@ -17,7 +17,10 @@ public partial class HotkeysView : UserControl
     new[]
     {
         (HotkeyActions.SaveReplay,      L.T("Letzte Sekunden speichern", "Save last seconds")),
-        (HotkeyActions.Screenshot,      L.T("Screenshot vom aktiven Fenster", "Screenshot of the active window")),
+        (HotkeyActions.SaveReplayShort, L.T("Extra-Clip kurz", "Extra clip short")),
+        (HotkeyActions.SaveReplayMedium,L.T("Extra-Clip mittel", "Extra clip medium")),
+        (HotkeyActions.SaveReplayLong,  L.T("Extra-Clip lang", "Extra clip long")),
+        (HotkeyActions.Screenshot,      L.T("Screenshot vom aktiven Monitor", "Screenshot of the active monitor")),
         (HotkeyActions.ToggleRecording, L.T("Recording Start/Stop", "Recording start/stop")),
         (HotkeyActions.ToggleOverlay,   L.T("Overlay öffnen/schließen", "Open/close overlay")),
         (HotkeyActions.ToggleBuffer,    L.T("Replay-Buffer pause/resume", "Replay buffer pause/resume")),
@@ -47,8 +50,8 @@ public partial class HotkeysView : UserControl
             return;
         }
 
-        SubheadingText.Text = L.T("Klicke auf einen Button, drücke die neue Tastenkombi. Esc bricht ab.",
-                                  "Click a button, then press the new key combo. Esc cancels.");
+        SubheadingText.Text = L.T("Klicke auf einen Button und drücke die Tastenkombi. Extra-Clips speichern höchstens den vorhandenen Rückblick und vergrößern den Buffer nicht.",
+                                  "Click a button and press the key combo. Extra clips save at most the available lookback and never enlarge the buffer.");
 
         foreach (var (action, label) in Actions)
         {
@@ -75,6 +78,26 @@ public partial class HotkeysView : UserControl
         };
         Grid.SetColumn(labelBlock, 0);
         grid.Children.Add(labelBlock);
+        if (ClipActions.IsAction(action))
+        {
+            grid.Children.Remove(labelBlock);
+            var labelPanel = new StackPanel();
+            labelPanel.Children.Add(labelBlock);
+            var duration = new ComboBox { MinWidth = 100, Margin = new Thickness(0, 4, 8, 0) };
+            int current = ClipActions.RequestedSeconds(host.Settings.Current, action);
+            foreach (int seconds in DurationText.Choices.Append(current).Distinct().OrderBy(seconds => seconds))
+                duration.Items.Add(new ComboBoxItem { Content = DurationText.Format(seconds), Tag = seconds });
+            duration.SelectedItem = duration.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (int)i.Tag == current);
+            duration.SelectionChanged += (_, _) =>
+            {
+                if (duration.SelectedItem is not ComboBoxItem { Tag: int seconds }) return;
+                host.Settings.Current.ReplayBuffer.ClipActionSeconds[action] = seconds;
+                host.Settings.Save();
+            };
+            labelPanel.Children.Add(duration);
+            Grid.SetColumn(labelPanel, 0);
+            grid.Children.Add(labelPanel);
+        }
 
         // Capture button (click to rebind)
         var captureBtn = new Button

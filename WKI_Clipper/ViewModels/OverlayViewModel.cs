@@ -102,10 +102,10 @@ public partial class OverlayViewModel : ObservableObject
     private void SelectTab(string tab) => CurrentTab = tab;
 
     [RelayCommand]
-    private async Task ToggleRecording() => await _host.ManualRecording.ToggleAsync();
+    private async Task ToggleRecording() => await _host.ToggleRecordingAsync();
 
     [RelayCommand]
-    private async Task ToggleBuffer() => await _host.ReplayBuffer.ToggleAsync();
+    private async Task ToggleBuffer() => await _host.ToggleReplayBufferAsync();
 
     [RelayCommand]
     private async Task SaveReplay() => await _host.ReplayBuffer.SaveLastAsync();
