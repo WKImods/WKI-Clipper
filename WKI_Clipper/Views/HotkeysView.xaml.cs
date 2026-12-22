@@ -13,6 +13,8 @@ namespace WKI_Clipper.Views;
 
 public partial class HotkeysView : UserControl
 {
+    private readonly HotkeyCapture _capture = new();
+
     public HotkeysView()
     {
         InitializeComponent();
@@ -142,98 +144,40 @@ public partial class HotkeysView : UserControl
 
     private void StartCapture(Button btn, AppHost host, string action)
     {
-        var defaultBg = (Brush)FindResource("PanelBrush");
-        var accentBg  = (Brush)FindResource("AccentBrush");
-        var prevContent = btn.Content;
-
+        bool started = _capture.Start(btn, candidate => OnCaptured(btn, host, action, candidate),
+            ignored: key => key is Key.Capital or Key.NumLock or Key.Scroll);
+        if (!started) return;
         btn.Content = L.T("Drücke Tastenkombi…  (Esc abbrechen)", "Press a key combo…  (Esc to cancel)");
-        btn.Background = accentBg;
-        btn.Focus();
-        Keyboard.Focus(btn);
+        btn.Background = (Brush)FindResource("AccentBrush");
+    }
 
-        KeyEventHandler? keyHandler = null;
-        KeyboardFocusChangedEventHandler? lostFocusHandler = null;
+    private void OnCaptured(Button btn, AppHost host, string action, HotkeyBinding? candidate)
+    {
+        btn.Background = (Brush)FindResource("PanelBrush");
 
-        void Cleanup()
+        // Symmetric collision guard: also refuses combos taken by stream-deck
+        // tiles — otherwise the clipper registers first and silently "steals"
+        // the tile's key while the tile still looks bound.
+        if (candidate != null && HotkeyService.FindCollision(host.Settings.Current, candidate, excludeAction: action) is { } clash)
         {
-            if (keyHandler != null) btn.PreviewKeyDown -= keyHandler;
-            if (lostFocusHandler != null) btn.LostKeyboardFocus -= lostFocusHandler;
+            // Wrapped: the owner's name is longer than the button is wide.
+            btn.Content = new TextBlock
+            {
+                Text = L.T($"Belegt durch {clash}", $"Taken by {clash}"),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center
+            };
+            return;
         }
 
-        keyHandler = (s, e) =>
+        if (candidate != null)
         {
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
-
-            if (key == Key.Escape)
-            {
-                btn.Content = prevContent;
-                btn.Background = defaultBg;
-                Cleanup();
-                e.Handled = true;
-                return;
-            }
-
-            if (IsModifierKey(key))
-            {
-                e.Handled = true;
-                return;
-            }
-
-            var modifiers = HotkeyModifier.None;
-            var km = Keyboard.Modifiers;
-            if ((km & ModifierKeys.Control) != 0) modifiers |= HotkeyModifier.Control;
-            if ((km & ModifierKeys.Alt) != 0)     modifiers |= HotkeyModifier.Alt;
-            if ((km & ModifierKeys.Shift) != 0)   modifiers |= HotkeyModifier.Shift;
-            if ((km & ModifierKeys.Windows) != 0) modifiers |= HotkeyModifier.Win;
-
-            int vk = KeyInterop.VirtualKeyFromKey(key);
-            if (vk == 0)
-            {
-                e.Handled = true;
-                return;
-            }
-
-            // Symmetric collision guard: also refuses combos taken by stream-deck
-            // tiles — otherwise the clipper registers first and silently "steals"
-            // the tile's key while the tile still looks bound.
-            var candidate = new HotkeyBinding { Modifiers = modifiers, Key = (uint)vk };
-            var clash = HotkeyService.FindCollision(host.Settings.Current, candidate, excludeAction: action);
-            if (clash != null)
-            {
-                // Wrapped: the owner's name is longer than the button is wide.
-                btn.Content = new TextBlock
-                {
-                    Text = L.T($"Belegt durch {clash}", $"Taken by {clash}"),
-                    TextWrapping = TextWrapping.Wrap,
-                    TextAlignment = TextAlignment.Center
-                };
-                btn.Background = defaultBg;
-                Cleanup();
-                e.Handled = true;
-                return;
-            }
-
             host.Settings.Current.Hotkeys[action] = candidate;
             host.Settings.Save();
             host.Hotkeys.RegisterAll();
-
-            btn.Content = DescribeBinding(host, action);
-            btn.Background = defaultBg;
-            Cleanup();
-            Logger.Info($"Hotkey rebound: {action} = {btn.Content}");
-            e.Handled = true;
-        };
-
-        lostFocusHandler = (s, e) =>
-        {
-            // Aborted by clicking elsewhere
-            btn.Content = DescribeBinding(host, action);
-            btn.Background = defaultBg;
-            Cleanup();
-        };
-
-        btn.PreviewKeyDown += keyHandler;
-        btn.LostKeyboardFocus += lostFocusHandler;
+            Logger.Info($"Hotkey rebound: {action} = {HotkeyEntryViewModel.Describe(candidate)}");
+        }
+        btn.Content = DescribeBinding(host, action);
     }
 
     // ---- Controller combos ----
@@ -554,12 +498,4 @@ public partial class HotkeysView : UserControl
             return HotkeyEntryViewModel.Describe(b);
         return L.T("— (nicht gebunden)", "— (not bound)");
     }
-
-    private static bool IsModifierKey(Key k) => k is
-        Key.LeftCtrl or Key.RightCtrl or
-        Key.LeftShift or Key.RightShift or
-        Key.LeftAlt or Key.RightAlt or
-        Key.LWin or Key.RWin or
-        Key.System or Key.None or
-        Key.Capital or Key.NumLock or Key.Scroll;
 }

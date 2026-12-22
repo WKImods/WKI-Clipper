@@ -37,6 +37,7 @@ public sealed class StreamButtonDialog : Window
     private readonly List<Border> _swatches = new();
 
     private HotkeyBinding? _hotkey;
+    private readonly HotkeyCapture _capture = new();
     private string _color;
 
     /// <summary>Set when OK was pressed — the configured (or edited) button.</summary>
@@ -150,6 +151,7 @@ public sealed class StreamButtonDialog : Window
 
         Content = root;
         UpdateParamArea();
+        Closed += (_, _) => _capture.Cancel();   // the owner registers the tile's hotkey right after: the hotkeys must be back on by then
     }
 
     private StreamAction CurrentAction => ((ActionChoice)_actionBox.SelectedItem!).Action;
@@ -205,66 +207,30 @@ public sealed class StreamButtonDialog : Window
         _param2Box.Text = typed;
     }
 
-    // ---- hotkey capture (same pattern as HotkeysView press-to-bind) ----
+    // ---- hotkey capture (press-to-bind) ----
 
     private void StartHotkeyCapture()
     {
-        var prev = _hotkeyBtn.Content;
+        if (!_capture.Start(_hotkeyBtn, OnHotkeyCaptured)) return;
         _hotkeyBtn.Content = L.T("Drücke Tastenkombi…  (Esc abbrechen)", "Press a key combo…  (Esc to cancel)");
         _hotkeyBtn.Background = (Brush)Application.Current.FindResource("AccentBrush");
         _hotkeyBtn.Foreground = (Brush)Application.Current.FindResource("OnAccentBrush");   // the prompt sits on the accent
-        _hotkeyBtn.Focus();
-        Keyboard.Focus(_hotkeyBtn);
+    }
 
-        KeyEventHandler? handler = null;
-        KeyboardFocusChangedEventHandler? lost = null;
-        void Cleanup()
+    private void OnHotkeyCaptured(HotkeyBinding? candidate)
+    {
+        if (candidate != null)
         {
-            if (handler != null) _hotkeyBtn.PreviewKeyDown -= handler;
-            if (lost != null) _hotkeyBtn.LostKeyboardFocus -= lost;
-            _hotkeyBtn.Background = (Brush)Application.Current.FindResource("PanelBrush");
-            _hotkeyBtn.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
-        }
-
-        handler = (_, e) =>
-        {
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
-            if (key == Key.Escape) { _hotkeyBtn.Content = prev; Cleanup(); e.Handled = true; return; }
-            if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
-                    or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
-            { e.Handled = true; return; }
-
-            var mods = HotkeyModifier.None;
-            var km = Keyboard.Modifiers;
-            if ((km & ModifierKeys.Control) != 0) mods |= HotkeyModifier.Control;
-            if ((km & ModifierKeys.Alt) != 0) mods |= HotkeyModifier.Alt;
-            if ((km & ModifierKeys.Shift) != 0) mods |= HotkeyModifier.Shift;
-            if ((km & ModifierKeys.Windows) != 0) mods |= HotkeyModifier.Win;
-
-            int vk = KeyInterop.VirtualKeyFromKey(key);
-            if (vk == 0) { e.Handled = true; return; }
-
-            var candidate = new HotkeyBinding { Modifiers = mods, Key = (uint)vk };
             var clash = FindCollision(candidate);
-            if (clash != null)
-            {
-                _hint.Text = L.T($"Kombination ist schon belegt: {clash}. Andere wählen.",
-                                 $"That combo is already taken: {clash}. Pick another.");
-                _hotkeyBtn.Content = prev;
-            }
-            else
-            {
-                _hotkey = candidate;
-                _hotkeyBtn.Content = DescribeHotkey();
-                _hint.Text = "";
-            }
-            Cleanup();
-            e.Handled = true;
-        };
-        lost = (_, _) => { _hotkeyBtn.Content = DescribeHotkey(); Cleanup(); };
-
-        _hotkeyBtn.PreviewKeyDown += handler;
-        _hotkeyBtn.LostKeyboardFocus += lost;
+            if (clash is null) _hotkey = candidate;
+            _hint.Text = clash is null
+                ? ""
+                : L.T($"Kombination ist schon belegt: {clash}. Andere wählen.",
+                      $"That combo is already taken: {clash}. Pick another.");
+        }
+        _hotkeyBtn.Content = DescribeHotkey();
+        _hotkeyBtn.Background = (Brush)Application.Current.FindResource("PanelBrush");
+        _hotkeyBtn.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
     }
 
     /// <summary>Human-readable owner of a colliding binding, or null when free (shared logic).</summary>
