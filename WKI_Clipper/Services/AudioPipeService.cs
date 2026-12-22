@@ -395,7 +395,7 @@ public sealed class AudioPipeService : IDisposable
     /// <summary>A write failed because the reader (ffmpeg) closed the pipe ("Pipe is broken" and friends are IOExceptions).</summary>
     internal static bool IsReaderGone(Exception ex) => ex is IOException;
 
-    private static void TrimIfStale(BufferedWaveProvider? buf, string tag)
+    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag)
     {
         if (buf is null) return;
         var ms = buf.BufferedDuration.TotalMilliseconds;
@@ -406,13 +406,14 @@ public sealed class AudioPipeService : IDisposable
         if (ms > 150)
         {
             var fmt = buf.WaveFormat;
-            int bytesPerMs = fmt.AverageBytesPerSecond / 1000;
-            int dropBytes = (int)((ms - 80) * bytesPerMs); // keep ~80 ms
+            // Whole frames only: a cut inside a frame shifts every following byte, the floats turn into noise and NaN, and the
+            // resampler keeps the NaN - the track is silent from then on.
+            int dropFrames = (int)((ms - 80) * fmt.SampleRate / 1000); // keep ~80 ms
             // BufferedWaveProvider has no "drop oldest" — fake it by reading
             // and discarding.
-            var trash = new byte[dropBytes];
-            buf.Read(trash, 0, dropBytes);
-            Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {dropBytes / bytesPerMs}ms");
+            var trash = new byte[dropFrames * fmt.BlockAlign];
+            buf.Read(trash, 0, trash.Length);
+            Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {dropFrames * 1000L / fmt.SampleRate}ms");
         }
     }
 
