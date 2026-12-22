@@ -26,7 +26,7 @@ public sealed class BufferStatusTextTests
     [InlineData(LookbackLimit.LowRam, "", "wenig Arbeitsspeicher frei, wird von selbst wieder länger")]
     [InlineData(LookbackLimit.DriveFull, "C:", "auf C: ist zu wenig Platz, wird wieder länger, sobald Platz frei ist")]
     [InlineData(LookbackLimit.DiskLimit, "C:", "durch „Festplatten-Cache maximal“ (2")]
-    [InlineData(LookbackLimit.RamLimit, "", "„Automatisch“ oder „Nur Festplatte“")]
+    [InlineData(LookbackLimit.RamLimit, "", "für die volle Länge braucht der Buffer die Festplatte (Einstellungen unter Video)")]
     public void A_shortened_buffer_names_both_lengths_and_the_reason(LookbackLimit reason, string drive, string expected)
     {
         string text = BufferStatusText.Lookback(Status(90, 45, reason, 2 * GiB, drive), 2);
@@ -91,6 +91,18 @@ public sealed class BufferStatusTextTests
     public void Too_little_free_memory_is_still_named_as_such()
         => Assert.StartsWith("Zu wenig Arbeitsspeicher",
             BufferStatusText.MemoryWarning(Memory(StorageReason.LowMemory, 120, true)));
+
+    [Fact]
+    public void Memory_instead_of_a_full_disk_names_the_disk_and_does_not_advise_what_is_already_chosen()
+    {
+        string text = BufferStatusText.MemoryWarning(Memory(StorageReason.DiskTooSmall, 120, true))!;
+
+        Assert.StartsWith("Auf dem Pufferlaufwerk ist zu wenig Platz", text);
+        Assert.Contains("hält 2 min.", text);
+        Assert.EndsWith("Platz schaffen oder „Festplatten-Cache maximal“ erhöhen.", text);
+        Assert.DoesNotContain("Automatisch", text);
+        Assert.DoesNotContain("Nur Festplatte", text);
+    }
 
     [Fact]
     public void A_memory_ring_that_fits_has_no_warning()

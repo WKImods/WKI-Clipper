@@ -106,7 +106,8 @@ public sealed class AutoStorageChoiceTests : IDisposable
         // The settings page announces what the start does.
         var page = _buffer.PlanStorage(length);
         Assert.Equal((d.Kind, d.LookbackSeconds, d.Shortened), (page.Kind, page.LookbackSeconds, page.Shortened));
-        Assert.DoesNotContain(_infos, m => m.Contains("—") && d.Kind == BufferStorageKind.Memory);
+        // The advice to choose "Automatic" or the disk belongs to the other reasons of a short RAM ring (BufferStatusText).
+        if (page.Kind == BufferStorageKind.Memory && page.Shortened) Assert.Equal(StorageReason.DiskTooSmall, page.Reason);
     }
 
     [Fact]

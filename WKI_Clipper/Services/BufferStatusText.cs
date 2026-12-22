@@ -64,6 +64,10 @@ internal static class BufferStatusText
     {
         if (!d.Shortened) return null;
         string length = DurationText.Format(d.LookbackSeconds);
+        // Only "Automatic" gets here, and it left the disk for lack of space: the advice below would lead back to both.
+        if (d.Reason == StorageReason.DiskTooSmall)
+            return L.T($"Auf dem Pufferlaufwerk ist zu wenig Platz, deshalb nutzt der Buffer den Arbeitsspeicher und hält {length}. Für die volle Länge Platz schaffen oder „Festplatten-Cache maximal“ erhöhen.",
+                       $"The buffer drive has too little space, so the buffer uses the RAM and keeps {length}. For the full length, free some space or raise “Maximum disk cache”.");
         // MemoryChosen on a shortened ring = the budget of the settings; LowMemory = the free RAM.
         string head = d.Reason == StorageReason.MemoryChosen
             ? L.T($"Das Arbeitsspeicher-Limit ({DiskPlan.FormatBytes(d.BudgetBytes)}) begrenzt den Rückblick auf {length}.",
@@ -85,9 +89,9 @@ internal static class BufferStatusText
                                            $"not enough space on {s.Drive}, it grows again once space is free"),
             LookbackLimit.DiskLimit => L.T($"durch „Festplatten-Cache maximal“ ({size}), für die volle Länge den Wert unter Video erhöhen",
                                            $"limited by “Maximum disk cache” ({size}), raise it under Video for the full length"),
-            // The RAM limit has no control in the UI, so the advice is another storage choice.
-            LookbackLimit.RamLimit => L.T($"durch das Arbeitsspeicher-Limit ({size}), für die volle Länge unter Video „Automatisch“ oder „Nur Festplatte“ wählen",
-                                          $"limited by the memory limit ({size}), choose “Automatic” or “Disk only” under Video for the full length"),
+            // The RAM limit has no control in the UI, and no storage choice is named: "Automatic" gets here too, when the disk is full.
+            LookbackLimit.RamLimit => L.T($"durch das Arbeitsspeicher-Limit ({size}), für die volle Länge braucht der Buffer die Festplatte (Einstellungen unter Video)",
+                                          $"limited by the memory limit ({size}), the full length needs the disk (see the settings under Video)"),
             _ => ""
         };
     }
