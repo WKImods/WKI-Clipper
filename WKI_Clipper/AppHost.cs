@@ -46,12 +46,14 @@ public sealed class AppHost : IDisposable
     public Task StopReplayBufferAsync()
     {
         _captureStartup.CancelPending();
+        _captureStartup.ForgetPostponed();
         return ReplayBuffer.StopAsync();
     }
 
     public async Task ToggleRecordingAsync()
     {
-        _captureStartup.CancelPending();
+        // A buffer that still waits for the encoder check starts after the recording (ResumeBufferAfterRecording).
+        _captureStartup.PostponePending();
         await CodecsReady;
         if (!_disposed) await ManualRecording.ToggleAsync();
     }
@@ -523,7 +525,11 @@ public sealed class AppHost : IDisposable
 
     private void ResumeBufferAfterRecording()
     {
-        if (!_bufferPausedForRecording) return;
+        if (!_bufferPausedForRecording)
+        {
+            if (_captureStartup.StartPostponed()) Logger.Info("Starting the replay buffer the recording had put off.");
+            return;
+        }
         _bufferPausedForRecording = false;
         Logger.Info("Resuming the replay buffer after the recording.");
         ReplayBuffer.Resume();
