@@ -359,7 +359,8 @@ public sealed class AppHost : IDisposable
         // The statistics and recorded mouse patterns are written on the UI thread, which owns the settings (the controller reads the
         // pipe on a pool thread). The patterns' samples live next to settings.json, one file each.
         Clicker = new ClickerController(() => Settings.Current.AutoClicker.Clicker, Settings.Save, new ClickerHostLauncher(),
-            new MousePatternStore(Settings.AppDataDir), post: work => RunOnUiThread(work));
+            new MousePatternStore(Settings.AppDataDir), post: work => RunOnUiThread(work),
+            isWindowsShuttingDown: () => Native.User32.GetSystemMetrics(Native.User32.SM_SHUTTINGDOWN) != 0);
         Settings.SettingsChanged += (_, _) => Clicker.OnSettingsChanged();
         // Only a lock, a click limit and a time limit are worth a toast; every other end shows in the state pill.
         Clicker.RunFinished += run =>

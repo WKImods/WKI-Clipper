@@ -332,6 +332,8 @@ begin
   DeleteFile(D + 'unins000.msg');
   DeleteOldFiles(D, '*.dll', '.dll');
   DeleteFile(D + 'Assets\ffmpeg\ffmpeg.exe');
+  DeleteFile(D + 'Assets\ffmpeg\LICENSE');
+  DeleteFile(D + 'Assets\ffmpeg\README.txt');
   DeleteOldFiles(D + 'Assets\DefaultCrosshairs', '*.png', '.png');
   // Empty folders only (RemoveDir fails on anything with files in it): the user's own files keep their folders.
   RemoveDir(D + 'Assets\DefaultCrosshairs');

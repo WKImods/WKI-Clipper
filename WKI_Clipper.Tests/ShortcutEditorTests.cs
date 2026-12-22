@@ -302,7 +302,7 @@ public sealed class ShortcutEditorTests : IDisposable
 
         Assert.Contains("Arma", _model.HotkeyCollision(ids[1], combo));   // taken by the other entry
         Assert.Null(_model.HotkeyCollision(ids[0], combo));            // an entry may keep its own
-        Assert.Contains("SaveReplay", _model.HotkeyCollision(ids[1], new HotkeyBinding { Modifiers = HotkeyModifier.None, Key = 0x78 }));   // F9 is the clipper's
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.SaveReplay)!, _model.HotkeyCollision(ids[1], new HotkeyBinding { Modifiers = HotkeyModifier.None, Key = 0x78 }));   // F9 is the clipper's
     }
 
     // ---- browsers ----

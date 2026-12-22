@@ -37,6 +37,10 @@ All hotkeys are rebindable in Settings → Hotkeys (press-to-bind, with collisio
 actions use the replay history already available and never increase the buffer's capacity. The
 AutoClicker's own hotkeys are recorded in its tab.
 
+Some games take the keyboard for themselves and switch the hotkeys of all other programs off
+(Skyrim, for example). The clipper then recognises its own combinations from the raw key presses
+Windows still delivers; it compares them with your hotkeys and neither logs nor stores any key.
+
 ### Controller
 
 Hold a button combination on an Xbox controller to run the same action as the hotkey —
@@ -154,7 +158,7 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
   RAM) and the machine has room for a game beside it; the page shows how long that is on
   your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder. If
   that drive cannot hold the whole length, *Automatic* uses whichever of the two holds more.
-  *Memory (RAM)* and *Disk (hidden buffer folder)* force one or the other.
+  *Memory only* and *Disk only* force one or the other.
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
 - **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
   reserve (8 GiB and 5 GiB by default). These apply to the volume of the configured buffer folder,
@@ -724,6 +728,8 @@ WKI_Clipper.exe (.NET 8 / WPF, tray)
 
 - **Legacy exclusive fullscreen** cannot be captured per window; the clipper falls back to
   the game's monitor. Borderless windowed works everywhere.
+- **Hotkeys in games run as administrator:** if such a game also takes the keyboard for itself,
+  Windows hides the key presses from normal programs. Start the clipper as administrator too.
 - **Anti-cheat:** nothing is injected into or read from the game process — only Windows'
   own capture APIs and, for FPS, Windows' own present log (a passive ETW session). Should
   be fine with BattlEye/EAC, but there is no guarantee.

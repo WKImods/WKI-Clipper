@@ -1,5 +1,6 @@
 using System;
 using WKI_Clipper.Models;
+using WKI_Clipper.ViewModels;
 
 namespace WKI_Clipper.Services;
 
@@ -17,5 +18,5 @@ public static class ClipActions
 
     public static string BindingHint(AppSettings settings, string action)
         => settings.Hotkeys.TryGetValue(action, out var binding) && binding.Key != 0
-            ? HotkeyService.DescribeBinding(binding) : L.T("unbelegt", "unbound");
+            ? HotkeyEntryViewModel.Describe(binding) : L.T("unbelegt", "unbound");
 }

@@ -118,8 +118,14 @@ public partial class PreflightView : UserControl
             FreeDiskGb: freeGb,
             ObsFreeDiskGb: obsGb,
             ObsDiskSeparate: obsSeparate,
-            Health: st.Health);
+            Health: st.Health,
+            ClipKey: BoundKey(host, Models.HotkeyActions.SaveReplay),
+            BufferKey: BoundKey(host, Models.HotkeyActions.ToggleBuffer));
     }
+
+    private static string? BoundKey(AppHost host, string action)
+        => host.Settings.Current.Hotkeys.TryGetValue(action, out var b) && b.Key != 0
+            ? ClipActions.BindingHint(host.Settings.Current, action) : null;
 
     /// <summary>Free gigabytes on the volume holding <paramref name="dir"/>; 0 when unknown.</summary>
     private static double FreeGb(string dir, out string? root)

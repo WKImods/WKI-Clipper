@@ -23,6 +23,11 @@ public partial class ClipsView : UserControl
     private MediaSort _sort;
     private int _page;
     private bool _refreshPending;
+    /// <summary>The next list shown starts on page 1: set by filter, search and sort, and kept until a list is rendered.</summary>
+    private bool _resetPosition;
+    /// <summary>A file changed while the gallery was hidden.</summary>
+    private bool _stale;
+    private long? _lastScanTicks;
     private long _notesRevision;
     private MediaFilter _filter = MediaFilter.All;
     private readonly Dictionary<MediaFilter, System.Windows.Controls.Button> _filterButtons = new();
@@ -44,7 +49,30 @@ public partial class ClipsView : UserControl
     {
         InitializeComponent();
         Loaded += OnLoaded;
+        IsVisibleChanged += (_, _) => OnVisibilityChanged();
     }
+
+    // Before Loaded there is nothing to refresh: OnLoaded does the first scan.
+    private void OnVisibilityChanged()
+    {
+        if (!IsLoaded || !IsVisible) return;
+        var age = _lastScanTicks is long ticks ? TimeSpan.FromMilliseconds(Environment.TickCount64 - ticks) : (TimeSpan?)null;
+        if (GalleryRefresh.OnShown(_stale, age) == GalleryRefreshAction.Load) RequestReload();
+    }
+
+    private void OnFilesChanged()
+    {
+        if (!IsLoaded) return;
+        if (GalleryRefresh.OnFilesChanged(IsVisible) == GalleryRefreshAction.Load) RequestReload();
+        else _stale = true;
+    }
+
+    // The save events arrive on background threads.
+    private void OnReplaySaved(object? sender, ReplaySavedInfo info) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnRecordingStopped(object? sender, RecordingResult result) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnScreenshotSaved(object? sender, string path) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnGifSaved(object? sender, string path) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnRecordingContinued(object? sender, RecordingPart part) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -56,8 +84,6 @@ public partial class ClipsView : UserControl
             RefreshBtn.Content = L.T("Aktualisieren", "Refresh");
             OpenClipsFolderBtn.Content = L.T("Clips-Ordner", "Clips folder");
             OpenShotsFolderBtn.Content = L.T("Screenshots-Ordner", "Screenshots folder");
-            EmptyHint.Text = L.T("Keine Dateien gefunden. Drück F9 für nen Clip oder F10 für nen Screenshot.",
-                                 "No files found. Press F9 for a clip or F10 for a screenshot.");
             SearchBox.ToolTip = L.T("Nach Dateiname oder Notiz suchen…", "Search by file name or note…");
             FavOnly.Content = L.T("★ Favoriten", "★ Favorites");
             BuildFilterButtons();
@@ -70,7 +96,7 @@ public partial class ClipsView : UserControl
             SortBox.SelectionChanged += (_, _) =>
             {
                 _sort = (MediaSort)SortBox.SelectedIndex;
-                Reload(host, scan: false);
+                Reload(host, scan: false, reset: true);
             };
             PreviousPage.Content = L.T("Zurück", "Previous");
             NextPage.Content = L.T("Weiter", "Next");
@@ -96,6 +122,17 @@ public partial class ClipsView : UserControl
         // A row's "Löschen" took its file away.
         host.GalleryDelete.Removed -= OnFileRemoved;
         host.GalleryDelete.Removed += OnFileRemoved;
+        // A new clip, GIF, recording (or a finished part of one) or screenshot.
+        host.ReplayBuffer.ReplaySaved -= OnReplaySaved;
+        host.ReplayBuffer.ReplaySaved += OnReplaySaved;
+        host.ManualRecording.RecordingStopped -= OnRecordingStopped;
+        host.ManualRecording.RecordingStopped += OnRecordingStopped;
+        host.Screenshots.ScreenshotSaved -= OnScreenshotSaved;
+        host.Screenshots.ScreenshotSaved += OnScreenshotSaved;
+        host.ReplayBuffer.GifSaved -= OnGifSaved;
+        host.ReplayBuffer.GifSaved += OnGifSaved;
+        host.ManualRecording.RecordingContinued -= OnRecordingContinued;
+        host.ManualRecording.RecordingContinued += OnRecordingContinued;
         Unloaded -= OnUnloaded;
         Unloaded += OnUnloaded;
 
@@ -110,19 +147,24 @@ public partial class ClipsView : UserControl
             host.Discord.JobChanged -= OnCompressJobChanged;
             host.ClipCut.Finished -= OnCutFinished;
             host.GalleryDelete.Removed -= OnFileRemoved;
+            host.ReplayBuffer.ReplaySaved -= OnReplaySaved;
+            host.ManualRecording.RecordingStopped -= OnRecordingStopped;
+            host.Screenshots.ScreenshotSaved -= OnScreenshotSaved;
+            host.ReplayBuffer.GifSaved -= OnGifSaved;
+            host.ManualRecording.RecordingContinued -= OnRecordingContinued;
         }
     }
 
     /// <summary>From a background thread: the editor saved a cut or moved an original to the Recycle Bin.</summary>
     private void OnCutFinished(string path)
     {
-        Dispatcher.BeginInvoke(new Action(RequestReload));
+        Dispatcher.BeginInvoke(new Action(OnFilesChanged));
     }
 
     /// <summary>A row's file went to the Recycle Bin (or was deleted for good): its row goes, a note being typed elsewhere stays.</summary>
     private void OnFileRemoved(string path)
     {
-        Dispatcher.BeginInvoke(new Action(RequestReload));
+        Dispatcher.BeginInvoke(new Action(OnFilesChanged));
     }
 
     private bool AnyNoteEditing() => _titles.Any(t => t.IsEditing);
@@ -156,20 +198,20 @@ public partial class ClipsView : UserControl
     private void OnSearchChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
         _search = SearchBox.Text ?? "";
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false, debounce: true);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false, debounce: true, reset: true);
     }
 
     private void OnFavOnlyChanged(object sender, RoutedEventArgs e)
     {
         _favOnly = FavOnly.IsChecked == true;
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false, reset: true);
     }
 
     private void OnGameFilterChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_rebuildingGameFilter) return;
         _game = GameFilter.SelectedItem is ComboBoxItem { Tag: string g } ? g : null;
-        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false);
+        if (App.Host != null && ItemsContainer != null) Reload(App.Host, scan: false, reset: true);
     }
 
     /// <summary>
@@ -205,7 +247,7 @@ public partial class ClipsView : UserControl
             var label = f switch
             {
                 MediaFilter.All         => L.T("Alle", "All"),
-                MediaFilter.Clips       => "Clips (F9)",
+                MediaFilter.Clips       => "Clips",
                 MediaFilter.Recordings  => "Recordings",
                 MediaFilter.Screenshots => "Screenshots",
                 MediaFilter.Compressed  => L.T("Komprimiert", "Compressed"),
@@ -221,12 +263,20 @@ public partial class ClipsView : UserControl
             {
                 _filter = f;
                 UpdateFilterButtonStates();
-                if (App.Host != null) Reload(App.Host, scan: false);
+                if (App.Host != null) Reload(App.Host, scan: false, reset: true);
             };
             _filterButtons[f] = btn;
             FilterRow.Children.Add(btn);
         }
         UpdateFilterButtonStates();
+    }
+
+    internal static string EmptyText(Models.AppSettings settings)
+    {
+        string clip = ClipActions.BindingHint(settings, Models.HotkeyActions.SaveReplay);
+        string shot = ClipActions.BindingHint(settings, Models.HotkeyActions.Screenshot);
+        return L.T($"Keine Dateien gefunden. Taste für Clip: {clip} · für Screenshot: {shot}",
+                   $"No files found. Clip key: {clip} · screenshot key: {shot}");
     }
 
     private void UpdateFilterButtonStates()
@@ -239,12 +289,13 @@ public partial class ClipsView : UserControl
         }
     }
 
-    private async void Reload(AppHost host, bool scan = true, bool debounce = false)
+    private async void Reload(AppHost host, bool scan = true, bool debounce = false, bool reset = false)
     {
         if (!IsLoaded) return;
         CommitNotes();
         var token = _loads.Begin();
         _refreshPending |= scan;
+        _resetPosition |= reset;
         PreviousPage.IsEnabled = NextPage.IsEnabled = false;
         CountText.Text = L.T("Medien werden geladen…", "Loading media…");
 
@@ -257,6 +308,9 @@ public partial class ClipsView : UserControl
                 var clipsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ClipsFolder);
                 var shotsDir = SettingsService.ExpandPath(host.Settings.Current.Output.ScreenshotsFolder);
                 MediaLibrary scanned;
+                // Cleared at the start: a file saved while this scan runs marks the gallery stale again.
+                _stale = false;
+                _lastScanTicks = Environment.TickCount64;
                 await _scanGate.WaitAsync(token);
                 try
                 {
@@ -297,8 +351,10 @@ public partial class ClipsView : UserControl
                 return;
             }
             _matches = matches;
-            _page = 0;
-            RenderPage(token);
+            bool toTop = _resetPosition;
+            _resetPosition = false;
+            _page = GalleryRefresh.PageAfterReload(_page, _matches.Count, PageSize, toTop);
+            RenderPage(token, toTop);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
@@ -321,11 +377,15 @@ public partial class ClipsView : UserControl
         CommitNotes();
         if (AnyNoteEditing()) return;
         _page += step;
-        RenderPage(_loads.Begin());
+        RenderPage(_loads.Begin(), toTop: true);
     }
 
-    private void RenderPage(CancellationToken token)
+    private void RenderPage(CancellationToken token, bool toTop)
     {
+        // The new rows grow as their previews and details arrive; until then the list keeps its old height, so a
+        // scroll position near the end is not clamped away.
+        double scrollOffset = toTop ? 0 : ItemsScroll.VerticalOffset;
+        ItemsContainer.MinHeight = scrollOffset > 0 ? ItemsContainer.ActualHeight : 0;
         _titles.Clear();
         ItemsContainer.Children.Clear();
         _compressLines.Clear();
@@ -333,8 +393,10 @@ public partial class ClipsView : UserControl
         int offset = _page * PageSize;
         var rows = _matches.Skip(offset).Take(PageSize).Select(BuildRow).ToArray();
         foreach (var row in rows) ItemsContainer.Children.Add(row.Card);
-        ItemsScroll.ScrollToTop();
+        ItemsScroll.ScrollToVerticalOffset(scrollOffset);
 
+        // Read on every render: the keys can be changed while the gallery exists.
+        if (rows.Length == 0 && App.Host is { } app) EmptyHint.Text = EmptyText(app.Settings.Current);
         EmptyHint.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         CountText.Text = rows.Length == 0 ? L.T("0 Treffer", "0 matches")
             : L.T($"{offset + 1}–{offset + rows.Length} von {_matches.Count}",
@@ -373,6 +435,7 @@ public partial class ClipsView : UserControl
                 row.Details.Text = MediaPreviewWindow.FormatDetails(preview.Probe);
                 if (row.Details.Text.Length > 0) row.Details.Visibility = Visibility.Visible;
             }
+            if (_loads.IsCurrent(token)) ItemsContainer.MinHeight = 0;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Logger.Error("Gallery thumbnail failed", ex); }
@@ -706,7 +769,7 @@ public partial class ClipsView : UserControl
         {
             if (_compressLines.TryGetValue(snapshot.SourcePath, out var line)) line.Apply(snapshot);
             // A finished compress is a new file in the "Komprimiert" folder.
-            if (snapshot.Outcome == CompressStatus.Succeeded) RequestReload();
+            if (snapshot.Outcome == CompressStatus.Succeeded) OnFilesChanged();
         }));
     }
 

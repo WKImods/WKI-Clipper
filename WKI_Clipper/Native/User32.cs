@@ -69,6 +69,10 @@ internal static partial class User32
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
+    /// <summary>When the message being handled was created, in milliseconds of GetTickCount (wraps around).</summary>
+    [DllImport("user32.dll")]
+    public static extern int GetMessageTime();
+
     /// <summary>The dwExtraInfo of the input message being handled (the AutoClicker tags its injected input there).</summary>
     [DllImport("user32.dll")]
     public static extern IntPtr GetMessageExtraInfo();
@@ -108,6 +112,9 @@ internal static partial class User32
     /// <summary>Width / height of the rectangle that spans all monitors.</summary>
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
+
+    /// <summary>Not zero while the Windows session is ending.</summary>
+    public const int SM_SHUTTINGDOWN = 0x2000;
 
     public const int GWL_EXSTYLE = -20;
     public const int GWL_STYLE = -16;

@@ -1,0 +1,356 @@
+using System;
+using System.Collections.Generic;
+using WKI_Clipper.Models;
+using WKI_Clipper.Services;
+using Xunit;
+
+namespace WKI_Clipper.Tests;
+
+/// <summary>
+/// The second way for the hotkeys (issue: F9 dead in Skyrim, whose exclusive keyboard switches RegisterHotKey off): one press is one
+/// action, no matter which of the two signals arrives, in which order, or whether both do. Fake keys and a fake clock only.
+/// </summary>
+public class HotkeyFallbackTests
+{
+    private const uint F9 = 0x78, F10 = 0x79, G = 0x47, Num1 = 0x61, End = 0x23;
+    private const uint Shift = 0x10, Ctrl = 0x11, Alt = 0x12, LWin = 0x5B;
+
+    private static readonly TimeSpan Ms = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>A keyboard whose records reach the fallback, and Windows' own key state (which may be blind while a game owns the keyboard).</summary>
+    private sealed class Rig : IDisposable
+    {
+        public readonly ManualTime Time = new();
+        public readonly List<string> Fired = new();
+        public readonly HashSet<uint> WindowsSeesDown = new();
+        public bool WindowsKeyStateIsLive = true;
+        public bool NumLock = true;
+        public readonly HotkeyFallback Fallback;
+
+        public Rig(params (string Action, HotkeyModifier Mods, uint Key)[] registered)
+        {
+            _start = Time.GetTimestamp() / TimeSpan.TicksPerMillisecond;
+            Fallback = new HotkeyFallback(Fired.Add, vk => WindowsKeyStateIsLive && WindowsSeesDown.Contains(vk), () => NumLock, run => run(), Time);
+            foreach (var (action, mods, key) in registered) Fallback.Add(action, mods, key, Now);
+        }
+
+        private readonly long _start;
+
+        /// <summary>The clock of the message times. It starts just before the wrap-around, which a PC reaches after 24.9 days.</summary>
+        public int Now => unchecked(int.MaxValue - 500 + (int)(Time.GetTimestamp() / TimeSpan.TicksPerMillisecond - _start));
+
+        /// <param name="at">When the key went down, if the UI thread gets to it later than that.</param>
+        public void Down(uint vk, bool extended = false, int? at = null)
+        {
+            WindowsSeesDown.Add(vk);
+            Fallback.OnKey(vk, Scan(vk), extended, up: false, at ?? Now);
+        }
+
+        public void Up(uint vk, bool extended = false, int? at = null)
+        {
+            WindowsSeesDown.Remove(vk);
+            Fallback.OnKey(vk, Scan(vk), extended, up: true, at ?? Now);
+        }
+
+        public void Hotkey(uint vk) => Fallback.OnHotkey(vk, Now);
+
+        public void Tap(uint vk) { Down(vk); Up(vk); }
+
+        public void Wait(int ms) => Time.Advance(ms * Ms);
+
+        /// <summary>Longer than the fallback waits for WM_HOTKEY.</summary>
+        public void Settle() => Wait(400);
+
+        private static uint Scan(uint vk) => vk & 0x7F;   // any stable number will do
+
+        public void Dispose() => Fallback.Dispose();
+    }
+
+    private static Rig Defaults() => new(
+        ("SaveReplay", HotkeyModifier.None, F9),
+        ("ToggleRecording", HotkeyModifier.Control, F9),
+        ("Screenshot", HotkeyModifier.None, F10),
+        ("ToggleOverlay", HotkeyModifier.Control | HotkeyModifier.Alt, G));
+
+    [Fact]
+    public void A_press_Windows_does_not_report_as_a_hotkey_runs_the_action_once()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        Assert.Empty(rig.Fired);      // Windows gets its chance first
+        rig.Settle();
+
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_press_Windows_reports_as_a_hotkey_is_left_to_it_whichever_signal_comes_first(bool hotkeyFirst)
+    {
+        using var rig = Defaults();
+
+        if (hotkeyFirst) rig.Hotkey(F9);
+        rig.Down(F9);
+        if (!hotkeyFirst) rig.Hotkey(F9);
+        rig.Up(F9);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Fact]
+    public void Two_quick_presses_are_two_actions()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Wait(60);
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(new[] { "SaveReplay", "SaveReplay" }, rig.Fired);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Two_quick_presses_that_Windows_reports_stay_with_it_even_when_the_signals_come_bunched(bool hotkeysFirst)
+    {
+        using var rig = Defaults();
+
+        if (hotkeysFirst) { rig.Hotkey(F9); rig.Hotkey(F9); }
+        rig.Tap(F9);
+        rig.Tap(F9);
+        if (!hotkeysFirst) { rig.Hotkey(F9); rig.Hotkey(F9); }
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Fact]
+    public void An_action_that_keeps_the_UI_thread_busy_does_not_run_again_when_its_key_record_is_read_late()
+    {
+        using var rig = Defaults();
+
+        rig.Down(Ctrl);
+        rig.Down(Alt);
+        int pressed = rig.Now;
+        rig.Hotkey(G);                // Windows hands WM_HOTKEY out first; the board opens and takes its time ...
+        rig.Wait(600);
+        rig.Down(G, at: pressed);     // ... and only then the record of the same press is read
+        rig.Up(G, at: pressed + 80);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Fact]
+    public void Repeats_read_late_are_still_repeats()
+    {
+        using var rig = Defaults();
+
+        int pressed = rig.Now;
+        rig.Hotkey(F9);
+        rig.Down(F9, at: pressed);
+        rig.Wait(4000);               // the UI thread hangs while the key is held
+        for (int ms = 500; ms < 4000; ms += 33) rig.Down(F9, at: pressed + ms);
+        rig.Up(F9);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Fact]
+    public void A_hotkey_reported_without_a_key_record_does_not_swallow_a_later_press()
+    {
+        using var rig = Defaults();
+
+        rig.Hotkey(F9);    // over an elevated window: WM_HOTKEY comes, the raw record does not
+        rig.Settle();
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void Holding_the_key_is_one_press()
+    {
+        using var rig = Defaults();
+
+        rig.Down(F9);
+        rig.Wait(1000);               // the longest repeat delay Windows offers
+        for (int i = 0; i < 60; i++) { rig.Down(F9); rig.Wait(33); }
+        rig.Up(F9);
+        rig.Settle();
+
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void A_missed_key_up_does_not_block_the_key_for_good()
+    {
+        using var rig = Defaults();
+
+        rig.Down(F9);                 // released over the lock screen, which nobody else hears
+        rig.Settle();
+        rig.Fired.Clear();
+        rig.Wait(5000);
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]    // a game that owns the keyboard may keep Windows' key state from following it: ours has to do then
+    public void The_modifiers_must_match_exactly_as_with_RegisterHotKey(bool windowsKeyStateIsLive)
+    {
+        using var rig = Defaults();
+        rig.WindowsKeyStateIsLive = windowsKeyStateIsLive;
+
+        rig.Down(Ctrl);
+        rig.Tap(F9);
+        rig.Tap(F10);                 // Ctrl+F10 is not bound here: nothing, and not the plain F10 action either
+        rig.Down(Alt);
+        rig.Tap(G);
+        rig.Up(Alt);
+        rig.Up(Ctrl);
+        rig.Down(Shift);
+        rig.Tap(F9);
+        rig.Up(Shift);
+        rig.Settle();
+
+        Assert.Equal(new[] { "ToggleRecording", "ToggleOverlay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void One_of_two_held_control_keys_still_counts_after_the_other_goes_up()
+    {
+        using var rig = Defaults();
+        rig.WindowsKeyStateIsLive = false;
+
+        rig.Down(Ctrl);
+        rig.Down(Ctrl, extended: true);
+        rig.Up(Ctrl);
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(new[] { "ToggleRecording" }, rig.Fired);
+    }
+
+    [Fact]
+    public void A_modifier_whose_key_up_was_missed_does_not_block_the_hotkeys()
+    {
+        using var rig = Defaults();
+
+        rig.Down(LWin);               // Win+L: the lock screen gets the key-up
+        rig.WindowsSeesDown.Remove(LWin);
+        rig.Tap(F9);
+        rig.Settle();
+
+        // The probe runs while F9 is down, so Windows' key state is known to be current.
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void AltGr_counts_as_Ctrl_and_Alt_like_Windows_does()
+    {
+        using var rig = new Rig(("AltQ", HotkeyModifier.Alt, 0x51), ("CtrlAltQ", HotkeyModifier.Control | HotkeyModifier.Alt, 0x51));
+
+        rig.WindowsSeesDown.Add(Ctrl);        // Windows adds the control key by itself; no key record says so
+        rig.Down(Alt, extended: true);
+        rig.Tap(0x51);
+        rig.Settle();
+
+        Assert.Equal(new[] { "CtrlAltQ" }, rig.Fired);
+    }
+
+    [Fact]
+    public void Taking_the_bindings_off_silences_a_waiting_press_and_every_later_one()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Fallback.Clear();         // a hotkey recorder opened (HotkeyService.Suspend)
+        rig.Settle();
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Fact]
+    public void A_key_that_is_held_while_it_gets_bound_does_not_fire()
+    {
+        using var rig = new Rig();
+
+        rig.Down(F9);                 // recorded as the new hotkey ...
+        rig.Fallback.Add("SaveReplay", HotkeyModifier.None, F9, rig.Now);
+        for (int i = 0; i < 10; i++) { rig.Wait(33); rig.Down(F9); }   // ... and still held
+        rig.Up(F9);
+        rig.Settle();
+        Assert.Empty(rig.Fired);
+
+        rig.Tap(F9);
+        rig.Settle();
+        Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void Registering_again_between_the_two_signals_does_not_run_the_action_twice()
+    {
+        using var rig = Defaults();
+
+        rig.WindowsSeesDown.Add(F9);
+        rig.Hotkey(F9);    // runs the action, which changes a setting and registers everything again
+        rig.Fallback.Clear();
+        rig.Fallback.Add("SaveReplay", HotkeyModifier.None, F9, rig.Now);
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
+    [Theory]
+    [InlineData(End, true, "Num")]     // the record names the key by its scan code
+    [InlineData(Num1, true, "Num")]    // ... or with Num Lock already applied
+    [InlineData(End, false, "End")]
+    public void A_numpad_key_is_the_key_Num_Lock_makes_of_it(uint reported, bool numLock, string expected)
+    {
+        using var rig = new Rig(("Num", HotkeyModifier.None, Num1), ("End", HotkeyModifier.None, End));
+        rig.NumLock = numLock;
+
+        rig.Tap(reported);
+        rig.Settle();
+
+        Assert.Equal(new[] { expected }, rig.Fired);
+    }
+
+    [Fact]
+    public void The_End_key_of_its_own_is_never_the_numpad()
+    {
+        using var rig = new Rig(("Num", HotkeyModifier.None, Num1), ("End", HotkeyModifier.None, End));
+
+        rig.Down(End, extended: true);
+        rig.Up(End, extended: true);
+        rig.Settle();
+
+        Assert.Equal(new[] { "End" }, rig.Fired);
+    }
+
+    [Fact]
+    public void Keys_that_are_not_bound_leave_no_trace()
+    {
+        using var rig = Defaults();
+
+        for (uint vk = 0x41; vk <= 0x5A; vk++) if (vk != G) rig.Down(vk);
+
+        Assert.Equal(0, rig.Fallback.HeldKeyCount);
+        rig.Down(F9);
+        Assert.Equal(1, rig.Fallback.HeldKeyCount);
+    }
+}

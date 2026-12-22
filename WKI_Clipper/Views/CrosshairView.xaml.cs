@@ -123,6 +123,7 @@ public partial class CrosshairView : UserControl
         if (host != null && _watching)
         {
             host.Crosshairs.LibraryChanged -= OnLibraryChanged;
+            host.Settings.SettingsChanged -= OnSettingsChanged;
             _watching = false;
         }
         PublishEditTarget();
@@ -130,6 +131,17 @@ public partial class CrosshairView : UserControl
 
     /// <summary>The STANDARD crosshair settings (enable switch, snapping, grid and the all-games look).</summary>
     private CrosshairSettings? S => App.Host?.Settings.Current.Crosshair;
+
+    internal static string HotkeyHintText(AppSettings settings)
+    {
+        string key = ClipActions.BindingHint(settings, HotkeyActions.ToggleCrosshair);
+        return L.T($"Ein-/Ausschalten: {key}. Bei geöffnetem Overlay lässt sich das Crosshair mit der Maus verschieben — beim Spielen sind Klicks durchlässig.",
+                   $"Toggle: {key}. While the overlay board is open you can drag the crosshair; during gameplay clicks pass through it.");
+    }
+
+    // The hotkey page can be open at the same time.
+    private void OnSettingsChanged(object? sender, AppSettings settings)
+        => Dispatcher.BeginInvoke(new Action(() => HotkeyHint.Text = HotkeyHintText(settings)));
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -139,8 +151,11 @@ public partial class CrosshairView : UserControl
         if (!_watching)
         {
             host.Crosshairs.LibraryChanged += OnLibraryChanged;
+            host.Settings.SettingsChanged += OnSettingsChanged;
             _watching = true;
         }
+        HotkeyHint.Text = HotkeyHintText(host.Settings.Current);   // on every load: the key may have been rebound
+
         // Catch anything dropped in while this view wasn't alive.
         host.Crosshairs.ScanFolder();
 
@@ -155,8 +170,6 @@ public partial class CrosshairView : UserControl
         }
 
         EnabledBox.Content = L.T("Crosshair anzeigen", "Show crosshair");
-        HotkeyHint.Text = L.T("Ein-/Ausschalten mit Strg+Alt+C. Bei geöffnetem Overlay lässt sich das Crosshair mit der Maus verschieben — beim Spielen sind Klicks durchlässig.",
-                              "Toggle with Ctrl+Alt+C. While the overlay board is open you can drag the crosshair; during gameplay clicks pass through it.");
         LibHeading.Text = L.T("Bibliothek", "Library");
         EmptyHint.Text = L.T("Noch keine PNGs. Füge unten welche hinzu — sie werden in den Clipper kopiert und bleiben dauerhaft verfügbar.",
                              "No PNGs yet. Add some below — they are copied into the clipper and stay available.");

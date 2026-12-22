@@ -1,6 +1,5 @@
 using System;
 using System.Windows;
-using System.Windows.Input;
 using WKI_Clipper.Models;
 using WKI_Clipper.ViewModels;
 using WKI_Clipper.Services;
@@ -16,6 +15,7 @@ namespace WKI_Clipper.Views;
 public sealed class HotkeyCaptureButton : Button
 {
     private readonly Func<HotkeyBinding, string?> _collision;
+    private readonly HotkeyCapture _capture;
 
     /// <summary>The bound combination, or null.</summary>
     public HotkeyBinding? Binding { get; private set; }
@@ -33,9 +33,11 @@ public sealed class HotkeyCaptureButton : Button
     public event Action? CaptureEnded;
 
     /// <param name="collision">The owner of a combination that is taken, or null when it is free.</param>
-    public HotkeyCaptureButton(HotkeyBinding? binding, Func<HotkeyBinding, string?> collision)
+    /// <param name="suspendHotkeys">See <see cref="HotkeyCapture"/>.</param>
+    public HotkeyCaptureButton(HotkeyBinding? binding, Func<HotkeyBinding, string?> collision, Action<bool>? suspendHotkeys = null)
     {
         _collision = collision;
+        _capture = new HotkeyCapture(suspendHotkeys);
         Binding = binding is { Key: not 0 } ? binding : null;
         // The theme styles exactly "Button" (an implicit style does not reach a subclass): take that look.
         Style = (Style)Application.Current.FindResource(typeof(Button));
@@ -77,54 +79,20 @@ public sealed class HotkeyCaptureButton : Button
 
     private void StartCapture()
     {
-        // A second click (or a double click) must not hang a second handler pair on the button: its Done would never run
-        // (the first handler marks the key handled), and the next plain key press would be bound as a global hotkey unseen.
-        if (IsCapturing) return;
+        if (!_capture.Start(this, OnCaptured)) return;
         IsCapturing = true;
-
         Content = L.T("Drücke Tastenkombi…  (Esc abbrechen)", "Press a key combo…  (Esc to cancel)");
         Background = (System.Windows.Media.Brush)Application.Current.FindResource("AccentBrush");
         Foreground = (System.Windows.Media.Brush)Application.Current.FindResource("OnAccentBrush");   // the prompt sits on the accent
-        Focus();
-        Keyboard.Focus(this);
+    }
 
-        KeyEventHandler? keys = null;
-        KeyboardFocusChangedEventHandler? lost = null;
-        void Done()
-        {
-            if (!IsCapturing) return;
-            IsCapturing = false;
-            if (keys != null) PreviewKeyDown -= keys;
-            if (lost != null) LostKeyboardFocus -= lost;
-            ClearValue(BackgroundProperty);   // back to the theme's button look
-            ClearValue(ForegroundProperty);
-            ShowBinding();
-            CaptureEnded?.Invoke();
-        }
-
-        keys = (_, e) =>
-        {
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
-            e.Handled = true;
-            if (key == Key.Escape) { Done(); return; }
-            if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
-                return;   // wait for the real key
-
-            var mods = HotkeyModifier.None;
-            var km = Keyboard.Modifiers;
-            if ((km & ModifierKeys.Control) != 0) mods |= HotkeyModifier.Control;
-            if ((km & ModifierKeys.Alt) != 0) mods |= HotkeyModifier.Alt;
-            if ((km & ModifierKeys.Shift) != 0) mods |= HotkeyModifier.Shift;
-            if ((km & ModifierKeys.Windows) != 0) mods |= HotkeyModifier.Win;
-
-            int vk = KeyInterop.VirtualKeyFromKey(key);
-            if (vk == 0) return;
-            Accept(new HotkeyBinding { Modifiers = mods, Key = (uint)vk });
-            Done();
-        };
-        lost = (_, _) => Done();   // clicked elsewhere: abort
-
-        PreviewKeyDown += keys;
-        LostKeyboardFocus += lost;
+    private void OnCaptured(HotkeyBinding? candidate)
+    {
+        if (candidate != null) Accept(candidate);   // still capturing for the owner: a rebuild it triggers waits for CaptureEnded
+        IsCapturing = false;
+        ClearValue(BackgroundProperty);   // back to the theme's button look
+        ClearValue(ForegroundProperty);
+        ShowBinding();
+        CaptureEnded?.Invoke();
     }
 }

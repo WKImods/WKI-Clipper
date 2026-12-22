@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
@@ -24,6 +25,7 @@ public sealed class TwitchChatService : IDisposable
     private static readonly TimeSpan SilenceBeforePing = TimeSpan.FromSeconds(60);
     /// <summary>That many unanswered rounds → the socket is dead, reconnect.</summary>
     private const int SilentRoundsBeforeReconnect = 3;
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
 
     private CancellationTokenSource? _cts;
     private Task? _loop;
@@ -43,6 +45,8 @@ public sealed class TwitchChatService : IDisposable
     public bool IsConnected => _connected;
     public bool IsEnabled => _cts is { IsCancellationRequested: false };
     public string Channel => _joinedChannel;
+    /// <summary>The channel of the last start, connected or still connecting; empty before the first.</summary>
+    public string TargetChannel { get; private set; } = "";
 
     /// <summary>True when Twitch did not answer the JOIN: the channel does not exist (anymore).</summary>
     public bool ChannelMissing { get { lock (_gate) return _joinWatch.Missing; } }
@@ -84,6 +88,7 @@ public sealed class TwitchChatService : IDisposable
         // and the mention highlight would re-check them against the new channel's name.
         if (!string.Equals(channel, _joinedChannel, StringComparison.OrdinalIgnoreCase))
             lock (_gate) _history.Clear();
+        TargetChannel = channel;
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _loop = Task.Run(() => RunAsync(channel, ct), ct);
@@ -102,13 +107,15 @@ public sealed class TwitchChatService : IDisposable
 
     private async Task RunAsync(string channel, CancellationToken ct)
     {
-        int backoffSec = 2;
+        var backoff = new ReconnectBackoff();
         while (!ct.IsCancellationRequested)
         {
+            var connectedFor = new Stopwatch();   // stays at zero when the connect fails
             try
             {
                 using var ws = new ClientWebSocket();
-                await ws.ConnectAsync(new Uri(Url), ct).ConfigureAwait(false);
+                await ReconnectBackoff.ConnectAsync(token => ws.ConnectAsync(new Uri(Url), token), ConnectTimeout, ct)
+                    .ConfigureAwait(false);
 
                 // Tags carry display name, color and badges — without this capability
                 // the chat would render as plain grey nicknames.
@@ -118,7 +125,7 @@ public sealed class TwitchChatService : IDisposable
 
                 _joinedChannel = channel;
                 _connected = true;
-                backoffSec = 2;
+                connectedFor.Start();
                 var joinedAt = DateTime.UtcNow;
                 lock (_gate) _joinWatch.Start(channel, joinedAt);
                 _ = WatchJoinAsync(channel, Interlocked.Increment(ref _joinGeneration), joinedAt.Ticks, ct);
@@ -127,7 +134,7 @@ public sealed class TwitchChatService : IDisposable
 
                 await ReadLoopAsync(ws, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 Logger.Warn("Twitch chat connection failed: " + ex.Message);
@@ -138,9 +145,9 @@ public sealed class TwitchChatService : IDisposable
             if (_connected) { _connected = false; StatusChanged?.Invoke(); }
             if (ct.IsCancellationRequested) break;
 
-            try { await Task.Delay(TimeSpan.FromSeconds(backoffSec), ct).ConfigureAwait(false); }
+            // Growing distance: don't hammer Twitch when offline.
+            try { await Task.Delay(backoff.Next(connectedFor.Elapsed), ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
-            backoffSec = Math.Min(backoffSec * 2, 60);   // don't hammer Twitch when offline
         }
         _connected = false;
         StatusChanged?.Invoke();
