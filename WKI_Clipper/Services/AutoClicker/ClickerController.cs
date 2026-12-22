@@ -116,8 +116,8 @@ public sealed record ClickerControllerTiming(TimeSpan HandshakeTimeout, TimeSpan
 /// keeps one helper process alive: creates the pipe, starts the process, does the hello handshake, pushes the settings (debounced
 /// 200 ms), mirrors the helper's state, writes every finished run into the statistics and tells the helper about the lock (blacklist)
 /// and the pickers. An unexpected end of the helper is answered with one restart, then <see cref="ClickerPhase.Error"/> until the
-/// switch is turned off and on again (<see cref="Retry"/>). A helper that does not confirm a lock within a second is killed; its
-/// replacement starts locked.
+/// switch is turned off and on again (<see cref="Retry"/>) - except while Windows shuts down. A helper that
+/// does not confirm a lock within a second is killed; its replacement starts locked.
 /// <para>
 /// Mouse patterns (mouse-patterns design 5.2): the samples live in <see cref="IMousePatternStore"/> and travel in their own messages,
 /// never inside the config: after the handshake's config one <see cref="PatternDataMessage"/> per pattern whose samples load, later
@@ -149,6 +149,7 @@ public sealed class ClickerController : IClickerLock, IDisposable
     private readonly ClickerControllerTiming _timing;
     private readonly TimeProvider _time;
     private readonly int _parentPid;
+    private readonly Func<bool> _isWindowsShuttingDown;
 
     private readonly object _gate = new();
     private readonly object _publishGate = new();
@@ -183,8 +184,10 @@ public sealed class ClickerController : IClickerLock, IDisposable
     /// <param name="patternStore">Where the samples of the mouse patterns live.</param>
     /// <param name="post">Runs a change of the settings on the thread that owns them (the UI thread); tests pass a direct call.</param>
     /// <param name="time">Clock of the handshake, debounce, lock and goodbye timers (tests pass a manual one). Only <see cref="Dispose"/> waits in real time.</param>
+    /// <param name="isWindowsShuttingDown">The Windows session is ending: it takes the helper with it, often before the clipper.</param>
     public ClickerController(Func<ClickerSettings> settings, Action save, IClickerHostLauncher launcher, IMousePatternStore patternStore,
-        Action<Action>? post = null, ClickerControllerTiming? timing = null, int? parentPid = null, TimeProvider? time = null)
+        Action<Action>? post = null, ClickerControllerTiming? timing = null, int? parentPid = null, TimeProvider? time = null,
+        Func<bool>? isWindowsShuttingDown = null)
     {
         _settings = settings;
         _save = save;
@@ -194,6 +197,7 @@ public sealed class ClickerController : IClickerLock, IDisposable
         _timing = timing ?? ClickerControllerTiming.Default;
         _time = time ?? TimeProvider.System;
         _parentPid = parentPid ?? Environment.ProcessId;
+        _isWindowsShuttingDown = isWindowsShuttingDown ?? (() => false);
         _debounce = _time.CreateTimer(_ => PushConfigNow(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _lockTimer = _time.CreateTimer(OnLockTimer, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
@@ -826,7 +830,14 @@ public sealed class ClickerController : IClickerLock, IDisposable
         {
             lock (_gate)
             {
-                if (!_disposed && !s.Deliberate && MousePatternRules.HostWanted(_settings()))
+                bool unexpected = !_disposed && !s.Deliberate && MousePatternRules.HostWanted(_settings());
+                bool windowsEnds = unexpected && _isWindowsShuttingDown();
+                if (windowsEnds)
+                {
+                    // Not a crash, and no process can start any more. The clipper is about to be closed as well.
+                    Logger.Info("AutoClicker: the helper ended because Windows is shutting down.");
+                }
+                else if (unexpected)
                 {
                     var fault = s.Ready ? ClickerFault.Crashed : ClickerFault.HandshakeFailed;
                     if (_restartsLeft > 0)
@@ -840,7 +851,7 @@ public sealed class ClickerController : IClickerLock, IDisposable
                         Logger.Error($"AutoClicker: the helper ended unexpectedly again ({fault}) - giving up until the switch is turned off and on.");
                     }
                 }
-                ReconcileLocked();
+                if (!windowsEnds) ReconcileLocked();
             }
         }
         PublishState();

@@ -260,6 +260,7 @@ public sealed class ClickerControllerTests
         public readonly List<ClickerRunInfo> Runs = new();
         private readonly List<PatternRecordedInfo> _recorded = new();
         public int Saves;
+        public volatile bool WindowsShutsDown;
 
         public Rig(bool armed = true, ClickerControllerTiming? timing = null, Action<FakeHostLauncher>? configure = null, bool patternsArmed = false)
         {
@@ -267,7 +268,7 @@ public sealed class ClickerControllerTests
             Settings.MousePatternsArmed = patternsArmed;
             configure?.Invoke(Launcher);
             Controller = new ClickerController(() => Settings, () => Interlocked.Increment(ref Saves), Launcher, Store, timing: timing ?? Timing,
-                parentPid: 1234, time: Time);
+                parentPid: 1234, time: Time, isWindowsShuttingDown: () => WindowsShutsDown);
             Controller.StateChanged += s => { lock (States) States.Add(s); };
             Controller.RunFinished += Runs.Add;
             Controller.PatternRecorded += r => { lock (_recorded) _recorded.Add(r); };
@@ -940,6 +941,21 @@ public sealed class ClickerControllerTests
 
         rig.Controller.Dispose();
 
+        Assert.Empty(rig.Launcher.Releases);
+    }
+
+    [Fact]
+    public async Task A_helper_Windows_ends_at_shutdown_is_no_crash_and_is_not_started_again()
+    {
+        using var rig = new Rig();
+        var host = await rig.StartReady();
+
+        rig.WindowsShutsDown = true;
+        host.Exit();                                        // Windows ends the helper before the clipper
+        await rig.WaitState(s => s.Phase != ClickerPhase.Ready);
+
+        Assert.Equal(ClickerFault.None, rig.Controller.State.Fault);
+        Assert.Single(rig.Launcher.Sessions);
         Assert.Empty(rig.Launcher.Releases);
     }
 

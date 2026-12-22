@@ -113,6 +113,9 @@ internal static partial class User32
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
 
+    /// <summary>Not zero while the Windows session is ending.</summary>
+    public const int SM_SHUTTINGDOWN = 0x2000;
+
     public const int GWL_EXSTYLE = -20;
     public const int GWL_STYLE = -16;
     /// <summary>WS_BORDER | WS_DLGFRAME: a full title bar. Borderless / fullscreen game windows do not have it.</summary>
