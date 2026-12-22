@@ -115,4 +115,77 @@ public sealed class AudioPacingTests
         Assert.Equal(0, AudioPacing.MicAllowanceSamples(10_000, 0, TickSamples));
         Assert.Equal(0, AudioPacing.MicAllowanceSamples(10_000, Channels, 0));
     }
+
+    // ---- ClockJumpWatch ----
+
+    [Theory]
+    [InlineData(1290)]
+    [InlineData(-4000)]
+    [InlineData(300)]
+    public void A_jump_of_the_system_clock_is_reported_once_with_its_size_and_direction(int jumpMs)
+    {
+        var clock = new ManualClock();
+        var watch = new ClockJumpWatch(clock);
+        clock.Pass(500);
+        Assert.Null(watch.Check());
+
+        clock.Pass(500, systemMs: 500 + jumpMs);
+
+        Assert.Equal(TimeSpan.FromMilliseconds(jumpMs), watch.Check());
+        clock.Pass(500);
+        Assert.Null(watch.Check());
+    }
+
+    [Fact]
+    public void Slow_corrections_of_the_system_clock_are_no_jump_however_far_they_add_up()
+    {
+        var clock = new ManualClock();
+        var watch = new ClockJumpWatch(clock);
+        for (int i = 0; i < 7200; i++)
+        {
+            clock.Pass(500, systemMs: 501);   // 7 s within an hour
+            Assert.Null(watch.Check());
+        }
+    }
+
+    [Fact]
+    public void A_thread_interrupted_while_reading_the_clocks_is_no_jump()
+    {
+        var clock = new ManualClock { PassWhileReadingMs = 400 };
+        var watch = new ClockJumpWatch(clock);
+        clock.PassWhileReadingMs = 0;
+        clock.Pass(500);
+        watch.Check();   // whatever the constructor caught
+        clock.PassWhileReadingMs = 400;
+        clock.Pass(500);
+        Assert.Null(watch.Check());
+        clock.PassWhileReadingMs = 0;
+        clock.Pass(500);
+        Assert.Null(watch.Check());
+    }
+
+    /// <summary>Both clocks by hand; optionally time passes between reading the one and the other.</summary>
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ms;
+        private DateTimeOffset _system = new(2026, 12, 21, 12, 43, 0, TimeSpan.Zero);
+
+        public int PassWhileReadingMs { get; set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => _ms;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            Pass(PassWhileReadingMs);
+            return _system;
+        }
+
+        public void Pass(int ms) => Pass(ms, ms);
+
+        public void Pass(int ms, int systemMs)
+        {
+            _ms += ms;
+            _system = _system.AddMilliseconds(systemMs);
+        }
+    }
 }

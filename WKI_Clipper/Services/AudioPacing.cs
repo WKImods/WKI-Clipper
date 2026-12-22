@@ -42,3 +42,38 @@ internal static class AudioPacing
         return (int)Math.Clamp(allowed, 0, tickSamples);
     }
 }
+
+/// <summary>
+/// Notices when Windows sets the system clock: it then moves differently from the monotonic one. Compares from call to call, so
+/// the slow corrections of a time sync never add up to a jump, and each jump is reported once.
+/// </summary>
+internal sealed class ClockJumpWatch
+{
+    private static readonly TimeSpan Threshold = TimeSpan.FromMilliseconds(250);
+    /// <summary>Reading both clocks takes no time; when it did, the thread was interrupted in between and the pair says nothing.</summary>
+    private static readonly TimeSpan LongestRead = TimeSpan.FromMilliseconds(50);
+
+    private readonly TimeProvider _clock;
+    private long _timestamp;
+    private DateTimeOffset _systemTime;
+
+    public ClockJumpWatch(TimeProvider clock)
+    {
+        _clock = clock;
+        _timestamp = clock.GetTimestamp();
+        _systemTime = clock.GetUtcNow();
+    }
+
+    /// <summary>How far the system clock jumped since the last call (negative = back), null when it did not.</summary>
+    public TimeSpan? Check()
+    {
+        long timestamp = _clock.GetTimestamp();
+        var systemTime = _clock.GetUtcNow();
+        if (_clock.GetElapsedTime(timestamp) > LongestRead) return null;
+
+        var jump = systemTime - _systemTime - _clock.GetElapsedTime(_timestamp, timestamp);
+        _timestamp = timestamp;
+        _systemTime = systemTime;
+        return jump.Duration() > Threshold ? jump : null;
+    }
+}

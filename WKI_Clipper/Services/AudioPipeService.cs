@@ -35,10 +35,19 @@ public sealed class AudioPipeService : IDisposable
     public event Action<string>? SourceFailed;
     public string? LastError { get; private set; }
 
+    /// <summary>Test seam: stands in for the WASAPI capture of the microphone (true) or the system sound (false).</summary>
+    internal Func<bool, IWaveIn>? CaptureFactory { get; init; }
+
+    /// <summary>
+    /// The writer measures time by the timestamps of this clock, never by the time of day: Windows sets that one while we run, and
+    /// ffmpeg's screen capture does not follow it.
+    /// </summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     private readonly string _pipeName;
     private NamedPipeServerStream? _server;
     private IWaveIn? _sysCapture;
-    private WasapiCapture? _micCapture;
+    private IWaveIn? _micCapture;
     private BufferedWaveProvider? _sysBuf;
     private BufferedWaveProvider? _micBuf;
     private CancellationTokenSource? _cts;
@@ -52,13 +61,14 @@ public sealed class AudioPipeService : IDisposable
     /// <summary>Frames of wall-clock-paced silence injected while the sources were idle.</summary>
     private long _silenceFrames;
 
-    private DateTime _lastStatsLog = DateTime.UtcNow;
+    private long _lastStatsLog;
     private readonly string? _micDeviceName;
     private readonly string? _sysDeviceName;
     private readonly float _micVolume;
     private readonly float _sysVolume;
     private readonly SystemAudioMode _sysMode;
     private readonly int? _gamePid;
+    private readonly bool _reportsClockJumps;
 
     /// <param name="sysMode">
     /// How to capture system audio, decided by the caller via
@@ -82,6 +92,7 @@ public sealed class AudioPipeService : IDisposable
         _micVolume = (float)Math.Clamp(settings.Audio.MicVolume, 0.0, 8.0);
         _sysVolume = (float)Math.Clamp(settings.Audio.SystemVolume, 0.0, 8.0);
         _gamePid = gamePid;
+        _reportsClockJumps = mask != AudioSourceMask.MicOnly;   // of two separate pipes one is enough
         _pipeName = "WKI_Clipper_Audio_" + Guid.NewGuid().ToString("N").Substring(0, 8);
     }
 
@@ -152,13 +163,19 @@ public sealed class AudioPipeService : IDisposable
         {
             try
             {
-                var micDev = FindCapture(enumerator, _micDeviceName)
-                            ?? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
-                // Match the sys capture cadence — NAudio default is 100 ms
-                // event period for WasapiCapture, which together with the
-                // ~10 ms loopback period creates a stuttering Math.Max
-                // pattern in the writer. 20 ms matches the sys side.
-                _micCapture = new WasapiCapture(micDev, useEventSync: true, audioBufferMillisecondsLength: 20);
+                string micName = "test source";
+                if (CaptureFactory is not null) _micCapture = CaptureFactory(true);
+                else
+                {
+                    var micDev = FindCapture(enumerator, _micDeviceName)
+                                ?? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                    // Match the sys capture cadence — NAudio default is 100 ms
+                    // event period for WasapiCapture, which together with the
+                    // ~10 ms loopback period creates a stuttering Math.Max
+                    // pattern in the writer. 20 ms matches the sys side.
+                    _micCapture = new WasapiCapture(micDev, useEventSync: true, audioBufferMillisecondsLength: 20);
+                    micName = micDev.FriendlyName;
+                }
                 _micBuf = new BufferedWaveProvider(_micCapture.WaveFormat)
                 {
                     BufferLength = 1 << 21,
@@ -178,7 +195,7 @@ public sealed class AudioPipeService : IDisposable
                 MicActive = true;
                 _micCapture.RecordingStopped += (sender, args) => CaptureStopped(sender, args, true);
                 _micCapture.StartRecording();
-                Logger.Info($"Audio mic capture started: {micDev.FriendlyName} | {_micCapture.WaveFormat} | vol={_micVolume:F2}");
+                Logger.Info($"Audio mic capture started: {micName} | {_micCapture.WaveFormat} | vol={_micVolume:F2}");
             }
             catch (Exception ex)
             {
@@ -200,6 +217,7 @@ public sealed class AudioPipeService : IDisposable
         }
 
         IsRunning = true;
+        _lastStatsLog = Clock.GetTimestamp();
         _connectTask = Task.Run(() => RunWriterAsync(ct), ct);
         return true;
     }
@@ -234,11 +252,12 @@ public sealed class AudioPipeService : IDisposable
             var micFloatBuf = new float[TICK_SAMPLES];
             var byteBuf = new byte[TICK_SAMPLES * 2];
 
-            var lastTrimCheck = DateTime.UtcNow;
+            long lastTrimCheck = Clock.GetTimestamp();
+            var clockJumps = new ClockJumpWatch(Clock);
 
-            // Wall-clock anchor for the silence pacing below: how much audio the
+            // Real-time anchor for the silence pacing below: how much audio the
             // stream SHOULD contain by now vs. how much we actually wrote.
-            var streamStart = DateTime.UtcNow;
+            long streamStart = Clock.GetTimestamp();
             long framesWritten = 0;
 
             while (!ct.IsCancellationRequested && _server.IsConnected)
@@ -251,9 +270,11 @@ public sealed class AudioPipeService : IDisposable
                 // gets trimmed promptly. Runs at the TOP of the loop so it still
                 // happens while the sources are idle (the silence path below
                 // continues, and a buffer must not be able to grow unwatched).
-                if ((DateTime.UtcNow - lastTrimCheck).TotalSeconds >= 0.5)
+                if (Clock.GetElapsedTime(lastTrimCheck).TotalSeconds >= 0.5)
                 {
-                    lastTrimCheck = DateTime.UtcNow;
+                    lastTrimCheck = Clock.GetTimestamp();
+                    if (clockJumps.Check() is { } jump && _reportsClockJumps)
+                        Logger.Info($"The system clock was set {(jump > TimeSpan.Zero ? "forward" : "back")} by {Math.Abs(jump.TotalMilliseconds):F0} ms - the audio keeps its own time");
                     BufferedWaveProvider? sb, mb;
                     lock (_srcLock) { sb = _sysBuf; mb = _micBuf; }
                     TrimIfStale(sb, "sys");
@@ -262,10 +283,10 @@ public sealed class AudioPipeService : IDisposable
 
                 // Stats every 5 s — also at the top, so throughput keeps being
                 // reported (and the silence counter stays visible) while idle.
-                if ((DateTime.UtcNow - _lastStatsLog).TotalSeconds >= 5)
+                if (Clock.GetElapsedTime(_lastStatsLog).TotalSeconds >= 5)
                 {
-                    var elapsed = (DateTime.UtcNow - _lastStatsLog).TotalSeconds;
-                    _lastStatsLog = DateTime.UtcNow;
+                    var elapsed = Clock.GetElapsedTime(_lastStatsLog).TotalSeconds;
+                    _lastStatsLog = Clock.GetTimestamp();
                     long sysIn = Interlocked.Exchange(ref _sysBytesIn, 0);
                     long micIn = Interlocked.Exchange(ref _micBytesIn, 0);
                     long out_ = Interlocked.Exchange(ref _bytesPumped, 0);
@@ -297,7 +318,7 @@ public sealed class AudioPipeService : IDisposable
                 // to bound the mic when it has to carry a tick alone and to pace the
                 // silence fallback below.
                 long deficitFrames = AudioPacing.DeficitFrames(
-                    DateTime.UtcNow - streamStart, framesWritten, TargetSampleRate);
+                    Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
 
                 if (micP != null)
                 {
@@ -465,7 +486,8 @@ public sealed class AudioPipeService : IDisposable
         try
         {
             IWaveIn cap;
-            if (mode == SystemAudioMode.Process && pid.HasValue)
+            if (CaptureFactory is not null) cap = CaptureFactory(false);
+            else if (mode == SystemAudioMode.Process && pid.HasValue)
             {
                 cap = new ProcessLoopbackCapture((uint)pid.Value);
                 Logger.Info($"AudioPipe: using ProcessLoopbackCapture for PID {pid.Value}");
