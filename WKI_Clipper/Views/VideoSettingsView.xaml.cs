@@ -179,13 +179,16 @@ public partial class VideoSettingsView : UserControl
         };
         _customBitrateBox.LostFocus += (_, _) =>
         {
-            if (int.TryParse(_customBitrateBox.Text.Replace("_", "").Replace(" ", ""), out var bps))
+            bool clamped = false;
+            if (BitrateInput.TryParse(_customBitrateBox.Text, out var bps, out clamped))
             {
                 host.Settings.Current.Video.Bitrate = bps;
                 host.Settings.Save();
                 host.ReplayBuffer.RequestRestart();
             }
-            UpdateBitrateHint(host);
+            // Shows what really applies: the clamped value, or the old one after unreadable input.
+            _customBitrateBox.Text = host.Settings.Current.Video.Bitrate.ToString();
+            UpdateBitrateHint(host, clamped);
         };
         VideoRows.Children.Add(LabeledRow(L.T("Bitrate (bps)", "Bitrate (bps)"), _customBitrateBox));
 
@@ -639,20 +642,16 @@ public partial class VideoSettingsView : UserControl
         catch { _resolutionHint.Text = ""; }
     }
 
-    private void UpdateBitrateHint(AppHost host)
+    private void UpdateBitrateHint(AppHost host, bool clamped = false)
     {
         if (_bitrateHint is null) return;
-        var v = host.Settings.Current.Video;
-        if (v.Quality == QualityPreset.Custom)
+        var source = host.ReplayBuffer.CurrentPlan?.Source;
+        if (source is null)
         {
-            _bitrateHint.Text = L.T($"Manuell: {v.Bitrate / 1_000_000} Mbps", $"Manual: {v.Bitrate / 1_000_000} Mbps");
+            try { source = CaptureTargetResolver.Resolve(host.Settings.Current.Capture, host.Settings.Current).Source; }
+            catch (InvalidOperationException) { }   // no monitor to capture: the hint uses the WQHD base
         }
-        else
-        {
-            var bps = QualityPresets.ComputeBitrate(v.Quality, v.Resolution);
-            _bitrateHint.Text = L.T($"Effektive Bitrate: {bps / 1_000_000} Mbps (errechnet aus Qualität × Auflösung)",
-                                    $"Effective bitrate: {bps / 1_000_000} Mbps (derived from quality × resolution)");
-        }
+        _bitrateHint.Text = BitrateInput.Hint(host.Settings.Current, source, clamped);
         _refreshBufferHint?.Invoke();
     }
 
