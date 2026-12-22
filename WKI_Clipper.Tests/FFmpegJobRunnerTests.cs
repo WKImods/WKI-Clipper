@@ -572,21 +572,32 @@ public sealed class FFmpegJobRunnerIntegrationTests : IDisposable
     {
         if (_ffmpeg is null) return;
         // The +faststart rewrite: no progress line for a long time, but the file is read all the while. Simulated with
-        // a hung ffmpeg whose read counter keeps moving for 3 s and then stops.
-        var origin = Stopwatch.GetTimestamp();
-        ulong counter = 0;
+        // a hung ffmpeg whose read counter moves for the first 12 polls (about 3 s) and then stops. Counted in polls
+        // and measured at the polls, so a late watchdog on a loaded machine cannot change the outcome.
+        const int growingPolls = 12;
+        int polls = 0;
+        long lastGrowth = 0, lastPoll = 0;
         using var runner = new FFmpegJobRunner(_ffmpeg, null, PartsFile)
         {
-            ReadCounter = _ => Stopwatch.GetElapsedTime(origin) < TimeSpan.FromSeconds(3) ? ++counter : counter
+            ReadCounter = _ =>
+            {
+                lastPoll = Stopwatch.GetTimestamp();
+                if (++polls <= growingPolls) lastGrowth = lastPoll;
+                return (ulong)Math.Min(polls, growingPolls);
+            }
         };
         var hungFinal = Path.Combine(_dir, "rewrite.mp4");
+        var stallAfter = TimeSpan.FromSeconds(1);
         var hung = new FFmpegJob($"-i pipe:0 -f mp4 \"{FFmpegJob.PartPathFor(hungFinal)}\"", hungFinal,
-                                 TimeSpan.FromSeconds(10), 1000, StallTimeout: TimeSpan.FromSeconds(1));
+                                 TimeSpan.FromSeconds(10), 1000, StallTimeout: stallAfter);
 
         var result = await runner.RunAsync(hung, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.Equal(FFmpegJobStatus.Failed, result.Status);   // it ends as hung - but only after the reading stopped
-        Assert.True(Stopwatch.GetElapsedTime(origin) >= TimeSpan.FromSeconds(3.8), "ended after " + Stopwatch.GetElapsedTime(origin));
+        Assert.True(polls > growingPolls, $"killed while still reading, after {polls} polls");
+        // The last poll is the one that gave up: a full stall time after the last growth (less the clock's rounding).
+        var quiet = Stopwatch.GetElapsedTime(lastGrowth, lastPoll);
+        Assert.True(quiet >= stallAfter * 0.9, "gave up after " + quiet + " without reading");
         Assert.False(File.Exists(FFmpegJob.PartPathFor(hungFinal)));
     }
 
