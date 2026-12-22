@@ -150,6 +150,7 @@ public sealed class ReplayBufferService : IDisposable
     private DateTime _memoryCutUtc = DateTime.MinValue;
     private int _memoryCutGen2 = -1;
     private int _guarding;
+    private readonly GrowthWindow _memoryGrowth = new();
     private static readonly TimeSpan MemoryGuardInterval = TimeSpan.FromSeconds(3);
     /// <summary>After a cut the OS needs a moment to show the freed RAM; a second cut waits at least this long.</summary>
     private static readonly TimeSpan MemoryCutSettle = TimeSpan.FromSeconds(10);
@@ -198,6 +199,10 @@ public sealed class ReplayBufferService : IDisposable
     /// screen or a UAC prompt has it - the capture would fail at once (tests replace it).
     /// </summary>
     internal Func<bool> InputDesktopAvailable { get; set; } = InputDesktop.IsAvailable;
+
+    /// <summary>The free RAM the storage decision and the low-RAM guard see, and the clock of the guards (tests set their own).</summary>
+    internal Func<RamStatus?> ReadRam { get; set; } = PhysicalMemory.Read;
+    internal Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
 
     /// <summary>
     /// Tests: replaces starting the run (storage, audio, ffmpeg) once its plan is resolved; the run then counts as started
@@ -1218,7 +1223,7 @@ public sealed class ReplayBufferService : IDisposable
     private (RamStatus? Ram, long Budget, bool RecentLowMemory) StorageInputs(bool coldStart)
     {
         var rb = _settings.Current.ReplayBuffer;
-        var measured = PhysicalMemory.Read();
+        var measured = ReadRam();
         var ram = BufferStoragePlanner.WithOwnRing(measured, _memory?.BytesInUse ?? 0);
         long budget = (long)BufferStoragePlanner.EffectiveMaxMemoryMB(rb.MaxMemoryMB, ram?.TotalBytes ?? 0) << 20;
         bool recent = coldStart && rb.StorageMode == BufferStorageMode.Auto
@@ -1292,6 +1297,7 @@ public sealed class ReplayBufferService : IDisposable
                 : new LimitCause(LookbackLimit.RamLimit, budget);
             _memoryCutUtc = DateTime.MinValue;
             _memoryCutGen2 = -1;
+            _memoryGrowth.Reset();
             if (d.Shortened && !_lowMemoryAnnounced)
             {
                 _lowMemoryAnnounced = true;
@@ -2596,12 +2602,13 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>
-    /// Low-RAM guard of the RAM ring: below the safety floor (max(1.5 GiB, 10 %) free) the ring gives back the difference,
-    /// oldest footage first, and the lookback shortens - one toast per session - instead of the game running out of memory.
-    /// The freed blocks are collected at once (otherwise the OS sees nothing freed), and a second cut needs both a settle
-    /// time and a gen-2 collection since the last one - without that hysteresis the guard kept cutting every tick for memory
-    /// that was already free but not yet collected. The budget is never raised again within the run; a cut below the
-    /// configured length is remembered, and Auto uses the disk at the next cold start (<see cref="StorageInputs"/>).
+    /// Low-RAM guard of the RAM ring: below the safety floor (<see cref="BufferStoragePlanner.SafetyFloorBytes"/>) the ring
+    /// gives back the difference, oldest footage first, and the lookback shortens - one toast per session - instead of the
+    /// game running out of memory. The freed blocks are collected at once (otherwise the OS sees nothing freed), and a second
+    /// cut needs both a settle time and a gen-2 collection since the last one - without that hysteresis the guard kept
+    /// cutting every tick for memory that was already free but not yet collected. Once there is room again for a while the
+    /// lookback grows back (<see cref="GrowMemory"/>). A cut below the configured length is remembered, and Auto uses the
+    /// disk at the next cold start (<see cref="StorageInputs"/>).
     /// Runs from one loop at a time (maintenance while recording, the pause guard while suspended).
     /// </summary>
     private void GuardMemory()
@@ -2609,40 +2616,104 @@ public sealed class ReplayBufferService : IDisposable
         if (Interlocked.CompareExchange(ref _guarding, 1, 0) != 0) return;
         try
         {
-            var mem = _memory;
-            if (mem is null) return;
-            var now = DateTime.UtcNow;
-            if (_memoryCutGen2 >= 0 && (now - _memoryCutUtc < MemoryCutSettle || GC.CollectionCount(2) <= _memoryCutGen2))
-                return;
-            if (PhysicalMemory.Read() is not { } ram) return;
-            var s = _settings.Current;
-            int seg = Math.Max(1, _runningRing.SegmentSeconds);
-            long video = FFmpegCommandBuilder.MaxEffectiveBitrate(s);
-            int tracks = ExpectedAudioTracks(s);
-            long minimum = BufferStoragePlanner.EstimateRingBytes(DurationText.MinSeconds, seg, video, tracks);
-            if (BufferStoragePlanner.ShrinkBudget(mem.BudgetBytes, mem.BytesInUse, ram, minimum) is not { } budget) return;
-
-            long freed = mem.SetBudget(budget);
-            mem.TrimPool();
-            _memoryCutUtc = now;
-            _memoryCutGen2 = GC.CollectionCount(2);
-            CollectFreedMemory();
-
-            int seconds = BufferStoragePlanner.LookbackForBytes(budget, RingLookbackSeconds, seg, video, tracks);
-            int cap = _memoryCapSeconds;
-            if (cap == 0 || seconds < cap) _memoryCapSeconds = seconds;
-            _memoryLimited = true;
-            _memoryCause = new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
-            if (EffectiveDurationSeconds < RingLookbackSeconds) _record.WriteLowMemory(now);
-            Logger.Warn($"RAM buffer: only {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free (floor {DiskPlan.FormatBytes(BufferStoragePlanner.SafetyFloorBytes(ram.TotalBytes))}) - " +
-                        $"budget {DiskPlan.FormatBytes(budget)}, freed {DiskPlan.FormatBytes(freed)}, lookback {DurationText.Format(EffectiveDurationSeconds)}");
-            if (_lowMemoryAnnounced) return;
-            _lowMemoryAnnounced = true;
-            BufferInfo?.Invoke(this, L.T(
-                $"Wenig freier Arbeitsspeicher — der Replay-Buffer gibt RAM frei und hält nur noch {DurationText.Format(EffectiveDurationSeconds)} Rückblick, damit das Spiel genug hat. Beim nächsten Start nutzt „Automatisch“ die Festplatte.",
-                $"Low free RAM — the replay buffer gives memory back and keeps only {DurationText.Format(EffectiveDurationSeconds)} of lookback so the game has enough. “Automatic” uses the disk from the next start on."));
+            // A (re)start decides about store and budget itself; a cut next to it would leave the cap of one decision with
+            // the budget of the other. Skipping a tick is enough: the next one is three seconds away.
+            if (!_lifecycleLock.Wait(0)) return;
+            try { CheckMemory(); }
+            finally { _lifecycleLock.Release(); }
         }
         finally { Interlocked.Exchange(ref _guarding, 0); }
+    }
+
+    // Assumes _lifecycleLock is held.
+    private void CheckMemory()
+    {
+        var mem = _memory;
+        if (mem is null) return;
+        var now = Clock();
+        if (_memoryCutGen2 >= 0 && (now - _memoryCutUtc < MemoryCutSettle || GC.CollectionCount(2) <= _memoryCutGen2))
+            return;
+        if (ReadRam() is not { } ram) return;
+        var s = _settings.Current;
+        int seg = Math.Max(1, _runningRing.SegmentSeconds);
+        // What the ring really records, not the largest monitor: a Full HD game next to an ultrawide holds more seconds in
+        // the same bytes. Paused for a recording there is no plan, the ring still holds the last source.
+        long video = FFmpegCommandBuilder.EffectiveBitrate(s, CurrentPlan?.Source ?? _lastStartedSource);
+        int tracks = ExpectedAudioTracks(s);
+        long minimum = BufferStoragePlanner.EstimateRingBytes(DurationText.MinSeconds, seg, video, tracks);
+        if (BufferStoragePlanner.ShrinkBudget(mem.BudgetBytes, mem.BytesInUse, ram, minimum) is not { } budget)
+        {
+            if (_memoryCause is { Reason: LookbackLimit.LowRam } cause) _memoryCause = cause with { Bytes = ram.AvailableBytes };
+            GrowMemory(mem, now, ram, seg, video, tracks);
+            return;
+        }
+
+        long freed = mem.SetBudget(budget);
+        mem.TrimPool();
+        _memoryGrowth.Reset();
+        _memoryCutUtc = now;
+        _memoryCutGen2 = GC.CollectionCount(2);
+        CollectFreedMemory();
+
+        int seconds = BufferStoragePlanner.LookbackForBytes(budget, RingLookbackSeconds, seg, video, tracks);
+        int cap = _memoryCapSeconds;
+        if (cap == 0 || seconds < cap) _memoryCapSeconds = seconds;
+        _memoryLimited = EffectiveDurationSeconds < RingLookbackSeconds;
+        _memoryCause = new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
+        if (_memoryLimited) _record.WriteLowMemory(now);
+        Logger.Warn($"RAM buffer: only {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free (floor {DiskPlan.FormatBytes(BufferStoragePlanner.SafetyFloorBytes(ram.TotalBytes))}) - " +
+                    $"budget {DiskPlan.FormatBytes(budget)}, freed {DiskPlan.FormatBytes(freed)}, lookback {DurationText.Format(EffectiveDurationSeconds)}");
+        if (!_memoryLimited || _lowMemoryAnnounced) return;
+        _lowMemoryAnnounced = true;
+        BufferInfo?.Invoke(this, L.T(
+            $"Wenig freier Arbeitsspeicher: Der Replay-Buffer gibt RAM frei und hält nur noch {DurationText.Format(EffectiveDurationSeconds)} Rückblick, damit das Spiel genug hat. Sobald wieder genug frei ist, wird der Rückblick von selbst länger.",
+            $"Low free RAM: the replay buffer gives memory back and keeps only {DurationText.Format(EffectiveDurationSeconds)} of lookback so the game has enough. The lookback grows again by itself once enough RAM is free."));
+    }
+
+    /// <summary>
+    /// The way back after a cut (or after a start with too little free RAM): when there was room for a longer lookback for
+    /// a whole minute (<see cref="GrowthWindow"/>), the ring gets the budget for it - up to the configured length and the RAM
+    /// limit of the settings, as a fresh start would decide. Not while a clip is saved: its pins count against the budget.
+    /// Assumes _lifecycleLock is held.
+    /// </summary>
+    private void GrowMemory(MemorySegmentStore mem, DateTime now, RamStatus ram, int seg, long video, int tracks)
+    {
+        var s = _settings.Current;
+        long limit = (long)BufferStoragePlanner.EffectiveMaxMemoryMB(s.ReplayBuffer.MaxMemoryMB, ram.TotalBytes) << 20;
+        int current = EffectiveDurationSeconds;
+        if (mem.BudgetBytes >= limit && current >= RingLookbackSeconds) return;
+
+        // The ceiling is estimated like the start does it (the largest monitor), so both end up at the same length.
+        int ceiling = BufferStoragePlanner.LookbackForBytes(limit, RingLookbackSeconds, seg, FFmpegCommandBuilder.MaxEffectiveBitrate(s), tracks);
+        int seconds = _memoryGrowth.Observe(now, BufferStoragePlanner.GrowTo(current, mem.BudgetBytes, ceiling, limit,
+            mem.BytesInUse, ram, seg, video, tracks));
+        if (seconds == 0 || Volatile.Read(ref _saving) != 0) return;
+        _memoryGrowth.Reset();
+
+        long budget = seconds >= ceiling ? limit : Math.Min(limit, BufferStoragePlanner.EstimateRingBytes(seconds, seg, video, tracks));
+        mem.SetBudget(budget);
+        bool full = seconds >= RingLookbackSeconds;
+        _memoryCapSeconds = full ? 0 : seconds;
+        _memoryLimited = !full;
+        _memoryCause = full ? null
+            : seconds >= ceiling ? new LimitCause(LookbackLimit.RamLimit, limit)
+            : new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
+        ApplyRingLength();
+        Logger.Info($"RAM buffer: {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free for {GrowthWindow.QuietTime.TotalSeconds:0} s - " +
+                    $"lookback {DurationText.Format(current)} -> {DurationText.Format(EffectiveDurationSeconds)}, budget {DiskPlan.FormatBytes(budget)}");
+    }
+
+    /// <summary>
+    /// The lookback changed while ffmpeg runs. That needs no restart: the segment muxer runs without a wrap and the RAM ring
+    /// has none, so the length is only what saves pick from (the epoch's ring), what prune keeps and the age limit of the
+    /// RAM ring. Assumes _lifecycleLock is held.
+    /// </summary>
+    private void ApplyRingLength()
+    {
+        var ring = RingPlan.Create(EffectiveDurationSeconds, _runningRing.SegmentSeconds);
+        _runningRing = ring;
+        if (_epoch is { } epoch) _epoch = epoch with { Ring = ring };
+        _memory?.SetAgeLimit(TimeSpan.FromSeconds(SegmentRetention.AgeWindowSeconds(ring, ring)));
     }
 
     private void StartWatchdog()

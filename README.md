@@ -160,10 +160,11 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
   regardless of where WKI Clipper is installed. Low space or a small cache budget can shorten lookback
   or stop disk buffering. Save operations check space before writing. RAM remains available and
   can be preferable when avoiding steady disk writes matters.
-- **Low RAM or disk space:** when free RAM runs low, the RAM lookback is shortened (oldest
-  footage first) so the game keeps its memory, and *Automatic* then picks the disk at new
-  starts for 7 days — or until you change the storage setting. On disk, a length that does
-  not fit is shortened — or the buffer refuses to start — instead of filling the drive.
+- **Low RAM or disk space:** when less than 10 % of the RAM (at least 1.5 GB, at most 3 GB) is
+  free, the RAM lookback is shortened (oldest footage first) so the game keeps its memory. After
+  a minute with enough free RAM it grows back to the length you set. *Automatic* picks the disk at
+  new starts for 7 days after a cut, or until you change the storage setting. On disk, a length
+  that does not fit is shortened — or the buffer refuses to start — instead of filling the drive.
 - **Gaps are marked, never hidden:** time missing inside the lookback — an Alt-Tab to
   another window in *Automatic* mode, a `Ctrl+F9` recording, a buffer restart — is bridged.
   The parts are joined into one MP4 with a chapter per part, and an automatic gallery note

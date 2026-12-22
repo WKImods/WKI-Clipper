@@ -144,12 +144,14 @@ public sealed class MemoryBufferUnitTests
     public void The_ram_budget_defaults_to_15_percent_capped_at_2_gb(int configured, long totalMB, int expected)
         => Assert.Equal(expected, BufferStoragePlanner.EffectiveMaxMemoryMB(configured, totalMB * MB));
 
-    [Fact]
-    public void The_safety_floor_is_one_and_a_half_gigabytes_or_ten_percent()
-    {
-        Assert.Equal(1536 * MB, BufferStoragePlanner.SafetyFloorBytes(8 * GB));
-        Assert.Equal((long)(48 * GB * 0.10), BufferStoragePlanner.SafetyFloorBytes(48 * GB));
-    }
+    [Theory]
+    [InlineData(8, 1536)]            // 10 % would be 0.8 GB: too little for a game next to Windows
+    [InlineData(16, 1638)]           // 10 %
+    [InlineData(32, 3072)]           // 10 % would be 3.2 GB
+    [InlineData(48, 3072)]           // 10 % took the ring away with 4.7 GB still free
+    [InlineData(128, 3072)]
+    public void The_safety_floor_is_ten_percent_between_one_and_a_half_and_three_gigabytes(long totalGB, long expectedMB)
+        => Assert.Equal(expectedMB, BufferStoragePlanner.SafetyFloorBytes(totalGB * GB) / MB);
 
     [Fact]
     public void Low_ram_shrinks_the_budget_by_the_missing_amount_but_never_below_the_minimum()
