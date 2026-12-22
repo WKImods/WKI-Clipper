@@ -259,7 +259,7 @@ public partial class VideoSettingsView : UserControl
             try { max = host.ReplayBuffer.LongestMemoryLookback(); }
             catch (Exception ex) { Logger.Warn("RAM lookback estimate failed: " + ex.Message); }
             return max > 0
-                ? L.T($"Automatisch (RAM bis {DurationText.Format(max)}, länger auf Festplatte)", $"Automatic (RAM up to {DurationText.Format(max)}, longer on disk)")
+                ? L.T($"Automatisch (bis {DurationText.Format(max)} im Arbeitsspeicher, länger auf Festplatte)", $"Automatic (up to {DurationText.Format(max)} in memory, longer on disk)")
                 : L.T("Automatisch (hier: Festplatte — zu wenig RAM für den Rückblick)", "Automatic (here: disk — not enough RAM for the lookback)");
         }
 
@@ -299,8 +299,8 @@ public partial class VideoSettingsView : UserControl
                     $"Determines how much a saved clip ({ClipActions.BindingHint(host.Settings.Current, HotkeyActions.SaveReplay)}) contains. Buffer storage: RAM, about {DiskPlan.FormatBytes(storage.EstimatedBytes)} (limit {DiskPlan.FormatBytes(storage.BudgetBytes)}) — no files on the disk, no SSD wear.");
                 if (storage.Shortened)
                 {
-                    _bufferDiskWarn.Text = L.T($"Zu wenig Arbeitsspeicher — der Buffer läuft nur mit {DurationText.Format(storage.LookbackSeconds)}. Für längere Rückblicke „Automatisch“ oder „Festplatte“ wählen.",
-                                               $"Not enough RAM — the buffer only runs with {DurationText.Format(storage.LookbackSeconds)}. For longer lookbacks choose “Automatic” or “Disk”.");
+                    _bufferDiskWarn.Text = L.T($"Zu wenig Arbeitsspeicher — der Buffer läuft nur mit {DurationText.Format(storage.LookbackSeconds)}. Für längere Rückblicke „Automatisch“ oder „Nur Festplatte“ wählen.",
+                                               $"Not enough RAM — the buffer only runs with {DurationText.Format(storage.LookbackSeconds)}. For longer lookbacks choose “Automatic” or “Disk only”.");
                     _bufferDiskWarn.Visibility = Visibility.Visible;
                 }
                 else _bufferDiskWarn.Visibility = Visibility.Collapsed;
@@ -314,7 +314,7 @@ public partial class VideoSettingsView : UserControl
                 StorageReason.OverBudget => L.T($" Zu lang für den RAM-Zwischenspeicher (braucht ca. {DiskPlan.FormatBytes(storage.EstimatedBytes)}, max. {DiskPlan.FormatBytes(ramBudget)}).",
                                                 $" Too long for the RAM buffer (needs about {DiskPlan.FormatBytes(storage.EstimatedBytes)}, max. {DiskPlan.FormatBytes(ramBudget)})."),
                 StorageReason.LowMemory => L.T(" Zu wenig Arbeitsspeicher für den RAM-Zwischenspeicher neben einem Spiel.", " Not enough RAM for the RAM buffer next to a game."),
-                StorageReason.RecentLowMemory => L.T(" Der RAM war zuletzt knapp — „Arbeitsspeicher“ wählen, um es trotzdem zu versuchen.", " RAM ran low recently — choose “Memory” to try anyway."),
+                StorageReason.RecentLowMemory => L.T(" Der RAM war zuletzt knapp — „Nur Arbeitsspeicher“ wählen, um es trotzdem zu versuchen.", " RAM ran low recently — choose “Memory only” to try anyway."),
                 StorageReason.CodecUnsupported => L.T(" AV1 lässt sich nicht im Arbeitsspeicher puffern.", " AV1 cannot be buffered in RAM."),
                 _ => ""
             };
@@ -382,8 +382,8 @@ public partial class VideoSettingsView : UserControl
         var storageBox = new System.Windows.Controls.ComboBox { MinWidth = 220 };
         autoItem = new System.Windows.Controls.ComboBoxItem { Content = AutoLabel() };
         storageBox.Items.Add(autoItem);
-        storageBox.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = L.T("Arbeitsspeicher (RAM)", "Memory (RAM)") });
-        storageBox.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = L.T("Festplatte (versteckter Buffer-Ordner)", "Disk (hidden buffer folder)") });
+        storageBox.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = L.T("Nur Arbeitsspeicher", "Memory only") });
+        storageBox.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = L.T("Nur Festplatte", "Disk only") });
         storageBox.SelectedIndex = host.Settings.Current.ReplayBuffer.StorageMode switch
         {
             BufferStorageMode.Memory => 1,
@@ -402,8 +402,8 @@ public partial class VideoSettingsView : UserControl
         };
         BufferRows.Children.Add(LabeledRow(L.T("Zwischenspeicher", "Buffer storage"), storageBox, new TextBlock
         {
-            Text = L.T("RAM: Der Rückblick bleibt im Arbeitsspeicher. Festplatte: Für lange Rückblicke bis 30 Minuten. Alte Segmente werden laufend aus dem versteckten Buffer-Ordner entfernt. Wechseln startet den Rückblick neu.",
-                       "RAM keeps the lookback in memory. Disk supports longer lookbacks of up to 30 minutes. Old segments are continuously removed from the hidden buffer folder. Switching starts the lookback over."),
+            Text = L.T("Automatisch wählt den Speicher passend zum Rückblick. Nur Arbeitsspeicher: schreibt keine Dateien auf die Platte; passt die Länge nicht hinein, wird der Rückblick gekürzt. Nur Festplatte: für lange Rückblicke bis 30 Minuten; alte Segmente werden laufend aus dem versteckten Buffer-Ordner entfernt. Wechseln startet den Rückblick neu.",
+                       "Automatic picks the storage that suits the lookback. Memory only writes no files to disk; if the length does not fit, the lookback is shortened. Disk only is for long lookbacks of up to 30 minutes; old segments are continuously removed from the hidden buffer folder. Switching starts the lookback over."),
             Style = (Style)FindResource("MutedStyle"),
             Margin = new Thickness(0, 4, 0, 0),
             TextWrapping = TextWrapping.Wrap
