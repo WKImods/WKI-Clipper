@@ -41,6 +41,18 @@ internal static class AudioPacing
         long allowed = deficitFrames * channels;
         return (int)Math.Clamp(allowed, 0, tickSamples);
     }
+
+    /// <summary>
+    /// How many of a source's buffered frames came too late to be used. What the stream still owes (<paramref name="owedFrames"/>,
+    /// at 48 kHz) is not among them: while ffmpeg waits for its video it takes no audio, and the buffer then holds exactly the
+    /// sound that is missing in the stream - cut it and silence takes its place. Only a backlog more than 150 ms above the debt
+    /// delays the sound; it is cut to 80 ms above it.
+    /// </summary>
+    public static long StaleFrames(long bufferedFrames, long owedFrames, int sourceSampleRate)
+    {
+        long excess = bufferedFrames - Math.Max(0, owedFrames) * sourceSampleRate / AudioPipeService.TargetSampleRate;
+        return excess * 1000 > 150L * sourceSampleRate ? excess - 80L * sourceSampleRate / 1000 : 0;
+    }
 }
 
 /// <summary>

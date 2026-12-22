@@ -277,8 +277,10 @@ public sealed class AudioPipeService : IDisposable
                         Logger.Info($"The system clock was set {(jump > TimeSpan.Zero ? "forward" : "back")} by {Math.Abs(jump.TotalMilliseconds):F0} ms - the audio keeps its own time");
                     BufferedWaveProvider? sb, mb;
                     lock (_srcLock) { sb = _sysBuf; mb = _micBuf; }
-                    TrimIfStale(sb, "sys");
-                    TrimIfStale(mb, "mic");
+                    long owedFrames = AudioPacing.DeficitFrames(
+                        Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
+                    TrimIfStale(sb, "sys", owedFrames);
+                    TrimIfStale(mb, "mic", owedFrames);
                 }
 
                 // Stats every 5 s — also at the top, so throughput keeps being
@@ -416,26 +418,20 @@ public sealed class AudioPipeService : IDisposable
     /// <summary>A write failed because the reader (ffmpeg) closed the pipe ("Pipe is broken" and friends are IOExceptions).</summary>
     internal static bool IsReaderGone(Exception ex) => ex is IOException;
 
-    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag)
+    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag, long owedFrames)
     {
         if (buf is null) return;
+        var fmt = buf.WaveFormat;
         var ms = buf.BufferedDuration.TotalMilliseconds;
-        // With both captures on 20 ms event-sync, the buffer should
-        // hover around 20–40 ms in steady state. We only trim when it
-        // really drifts (> 150 ms) — trimming earlier eats fresh
-        // samples and itself becomes audible as stutter.
-        if (ms > 150)
-        {
-            var fmt = buf.WaveFormat;
-            // Whole frames only: a cut inside a frame shifts every following byte, the floats turn into noise and NaN, and the
-            // resampler keeps the NaN - the track is silent from then on.
-            int dropFrames = (int)((ms - 80) * fmt.SampleRate / 1000); // keep ~80 ms
-            // BufferedWaveProvider has no "drop oldest" — fake it by reading
-            // and discarding.
-            var trash = new byte[dropFrames * fmt.BlockAlign];
-            buf.Read(trash, 0, trash.Length);
-            Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {dropFrames * 1000L / fmt.SampleRate}ms");
-        }
+        long staleFrames = AudioPacing.StaleFrames(buf.BufferedBytes / fmt.BlockAlign, owedFrames, fmt.SampleRate);
+        if (staleFrames <= 0) return;
+
+        // Whole frames only: a cut inside a frame shifts every following byte, the floats turn into noise and NaN, and the
+        // resampler keeps the NaN - the track is silent from then on.
+        // BufferedWaveProvider has no "drop oldest" — fake it by reading and discarding.
+        var trash = new byte[staleFrames * fmt.BlockAlign];
+        buf.Read(trash, 0, trash.Length);
+        Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {staleFrames * 1000 / fmt.SampleRate}ms");
     }
 
     private ISampleProvider? _sysProvider;

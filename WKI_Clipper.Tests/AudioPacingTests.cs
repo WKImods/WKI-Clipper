@@ -116,6 +116,38 @@ public sealed class AudioPacingTests
         Assert.Equal(0, AudioPacing.MicAllowanceSamples(10_000, Channels, 0));
     }
 
+    // ---- StaleFrames ----
+
+    [Theory]
+    [InlineData(150, 0)]     // at the limit
+    [InlineData(151, 71)]    // above it: down to 80 ms
+    [InlineData(500, 420)]
+    public void A_backlog_the_stream_does_not_owe_is_stale_down_to_80_ms(int bufferedMs, int staleMs)
+        => Assert.Equal(staleMs * 48, AudioPacing.StaleFrames(bufferedMs * 48, owedFrames: 0, SampleRate));
+
+    [Theory]
+    [InlineData(250, 250)]     // ffmpeg took nothing for a while: exactly this is still to be written
+    [InlineData(2000, 1900)]
+    [InlineData(400, 5000)]    // the source lost sound itself, silence fills the rest later
+    public void A_backlog_the_stream_still_owes_is_kept(int bufferedMs, int owedMs)
+        => Assert.Equal(0, AudioPacing.StaleFrames(bufferedMs * 48, owedMs * 48, SampleRate));
+
+    [Fact]
+    public void Only_what_exceeds_the_debt_is_stale_and_80_ms_stay_on_top()
+        => Assert.Equal((900 - 600 - 80) * 48, AudioPacing.StaleFrames(900 * 48, 600 * 48, SampleRate));
+
+    [Fact]
+    public void A_stream_ahead_of_the_clock_owes_nothing()
+        => Assert.Equal((300 - 80) * 48, AudioPacing.StaleFrames(300 * 48, owedFrames: -SampleRate, SampleRate));
+
+    [Fact]
+    public void The_debt_is_counted_in_the_frames_of_the_source()
+    {
+        // 250 ms at 96 kHz against 250 ms owed at 48 kHz: nothing is stale.
+        Assert.Equal(0, AudioPacing.StaleFrames(24000, 12000, sourceSampleRate: 96000));
+        Assert.Equal((500 - 250 - 80) * 96, AudioPacing.StaleFrames(48000, 12000, sourceSampleRate: 96000));
+    }
+
     // ---- ClockJumpWatch ----
 
     [Theory]
