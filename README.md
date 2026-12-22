@@ -156,18 +156,23 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
 - **Buffer storage:** *Automatic* keeps the lookback in **RAM** — no files, no SSD wear,
   nothing in Explorer — while it fits the RAM budget (the smaller of 2 GB and 15 % of your
   RAM) and the machine has room for a game beside it; the page shows how long that is on
-  your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder.
+  your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder. If
+  that drive cannot hold the whole length, *Automatic* uses whichever of the two holds more.
   *Memory only* and *Disk only* force one or the other.
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
 - **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
   reserve (8 GiB and 5 GiB by default). These apply to the volume of the configured buffer folder,
-  regardless of where WKI Clipper is installed. Low space or a small cache budget can shorten lookback
-  or stop disk buffering. Save operations check space before writing. RAM remains available and
-  can be preferable when avoiding steady disk writes matters.
-- **Low RAM or disk space:** when free RAM runs low, the RAM lookback is shortened (oldest
-  footage first) so the game keeps its memory, and *Automatic* then picks the disk at new
-  starts for 7 days — or until you change the storage setting. On disk, a length that does
-  not fit is shortened — or the buffer refuses to start — instead of filling the drive.
+  regardless of where WKI Clipper is installed. Low space or a small cache budget shortens the
+  lookback, also while recording; once the space is back for a minute it grows again. Only when not
+  even 15 seconds fit does disk buffering stop, and it removes its segments. Save operations check
+  space before writing. RAM remains available and can be preferable when avoiding steady disk
+  writes matters.
+- **Low RAM or disk space:** when less than 10 % of the RAM (at least 1.5 GB, at most 3 GB) is
+  free, the RAM lookback is shortened (oldest footage first) so the game keeps its memory. After
+  a minute with enough free RAM it grows back to the length you set. If you quit before that,
+  *Automatic* prefers the disk at new starts for 7 days, or until you change the storage setting.
+  On disk, a length that does not fit is shortened — or the buffer refuses to start — instead of
+  filling the drive.
 - **Gaps are marked, never hidden:** time missing inside the lookback — an Alt-Tab to
   another window in *Automatic* mode, a `Ctrl+F9` recording, a buffer restart — is bridged.
   The parts are joined into one MP4 with a chapter per part, and an automatic gallery note

@@ -117,6 +117,13 @@ public sealed class ReplayBufferService : IDisposable
     private volatile LimitCause? _diskCause;
     private volatile LimitCause? _stopCause;
     private int _lastAnnouncedCap = -1;
+    private readonly GrowthWindow _diskGrowth = new();
+    // One toast per session for a drive that fills up while recording.
+    private bool _diskCutAnnounced;
+    // Why the buffer folder cannot take a disk ring, set at every start; null = it can. A RAM buffer runs without it.
+    private volatile string? _folderProblem;
+    // The buffer had to stop for a full drive: none of its segments may stay behind (read by the prune, a start clears it).
+    private volatile bool _dropDiskRing;
     // What the disk ring occupies at the running lookback (status line).
     private long _diskRingBytes;
     private sealed record SaveReservation(string Volume, long Bytes, string Part, string? Intermediate)
@@ -126,8 +133,16 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     private SaveReservation? _saveReservation;
+    // Restarts after a failed source, picture and sound apart: a headset with a loose contact must not use up the restarts
+    // the picture may need.
     private readonly CaptureRecoveryBudget _sourceRecovery = new();
+    private readonly CaptureRecoveryBudget _audioRecovery = new();
     private int _faultedGeneration = -1;
+    // Set when the sound failed too often: the next run records silence instead (once), with the reason for the user.
+    private string? _soundOffReason;
+    private bool _soundOffAnnounced;
+    // Audio tracks of the last run that had sound.
+    private int _audioTracks;
 
     // ---- RAM ring ----
     // The in-memory ring of this session; null while the buffer records to disk. Like the segment files it outlives
@@ -150,6 +165,7 @@ public sealed class ReplayBufferService : IDisposable
     private DateTime _memoryCutUtc = DateTime.MinValue;
     private int _memoryCutGen2 = -1;
     private int _guarding;
+    private readonly GrowthWindow _memoryGrowth = new();
     private static readonly TimeSpan MemoryGuardInterval = TimeSpan.FromSeconds(3);
     /// <summary>After a cut the OS needs a moment to show the freed RAM; a second cut waits at least this long.</summary>
     private static readonly TimeSpan MemoryCutSettle = TimeSpan.FromSeconds(10);
@@ -198,6 +214,13 @@ public sealed class ReplayBufferService : IDisposable
     /// screen or a UAC prompt has it - the capture would fail at once (tests replace it).
     /// </summary>
     internal Func<bool> InputDesktopAvailable { get; set; } = InputDesktop.IsAvailable;
+
+    /// <summary>The free RAM the storage decision and the low-RAM guard see, and the clock of the guards (tests set their own).</summary>
+    internal Func<RamStatus?> ReadRam { get; set; } = PhysicalMemory.Read;
+    internal Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
+
+    /// <summary>The free space the disk plan and the disk guard see (tests set their own).</summary>
+    internal FreeSpaceProbe ProbeFreeSpace { get; set; } = DiskProbe.TryGetFreeSpace;
 
     /// <summary>
     /// Tests: replaces starting the run (storage, audio, ffmpeg) once its plan is resolved; the run then counts as started
@@ -481,6 +504,39 @@ public sealed class ReplayBufferService : IDisposable
         // A start of its own is a new episode: its first start without a picture gets the toast again, a sleeping monitor its notice.
         _noPictureStreak = 0;
         _sleepAnnounced = false;
+        _soundOffReason = null;
+        _soundOffAnnounced = false;
+        _diskCutAnnounced = false;
+    }
+
+    /// <summary>Finds the buffer folder and creates it if needed. Returns why it cannot be used, null when it can.</summary>
+    private string? PrepareBufferFolder()
+    {
+        lock (_diskFilesGate) _bufferDir = ResolveBufferDir(warn: true);
+        if (!SafeCacheLocation(_bufferDir))
+            return L.T("Unsicherer Pufferpfad. Bitte einen eigenen lokalen Ordner auswählen.",
+                       "Unsafe cache path. Please select a dedicated local folder.");
+        if (Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+        {
+            lock (_diskFilesGate) _bufferDir = Path.Combine(_bufferDir, "WKI_ReplayCache");
+            if (!SafeCacheLocation(_bufferDir) || Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+                return L.T("Der Cache-Unterordner ist bereits belegt. Bitte einen anderen Ordner auswählen.",
+                           "The cache subfolder is already in use. Please select another folder.");
+        }
+        // A folder this app creates is its own and may be hidden; a folder the user picked that already exists is not.
+        if (Directory.Exists(_bufferDir)) return null;
+        try
+        {
+            Directory.CreateDirectory(_bufferDir);
+            _record.AddCreated(_bufferDir);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warn($"ReplayBuffer: could not create cache folder '{_bufferDir}': {ex.Message}");
+            return L.T("Pufferordner konnte nicht angelegt werden. Prüfe Pfad und Schreibrechte.",
+                       "Could not create the cache folder. Check the path and write permissions.");
+        }
     }
 
     // Assumes _lifecycleLock is held.
@@ -488,42 +544,20 @@ public sealed class ReplayBufferService : IDisposable
     {
         bool wasWaiting = _waitingForDisplay;
         _waitingForDisplay = false;
-        lock (_diskFilesGate) _bufferDir = ResolveBufferDir(warn: true);
-        if (!SafeCacheLocation(_bufferDir))
+        _folderProblem = PrepareBufferFolder();
+        if (_folderProblem is { } problem)
         {
-            BufferError?.Invoke(this, L.T("Unsicherer Pufferpfad. Bitte einen eigenen lokalen Ordner auswählen.",
-                                         "Unsafe cache path. Please select a dedicated local folder."));
-            return;
-        }
-        if (Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
-        {
-            lock (_diskFilesGate) _bufferDir = Path.Combine(_bufferDir, "WKI_ReplayCache");
-            if (!SafeCacheLocation(_bufferDir) || Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+            // Automatic decides below whether this run needs the folder at all.
+            if (_settings.Current.ReplayBuffer.StorageMode == BufferStorageMode.Disk || !MpegTs.SupportsCodec(_settings.Current.Video.Codec))
             {
-                BufferError?.Invoke(this, L.T("Der Cache-Unterordner ist bereits belegt. Bitte einen anderen Ordner auswählen.",
-                                             "The cache subfolder is already in use. Please select another folder."));
+                BufferError?.Invoke(this, problem);
                 return;
             }
-        }
-        // A folder this app creates is its own and may be hidden; a folder the user picked that already exists is not.
-        if (!Directory.Exists(_bufferDir))
-        {
-            try
-            {
-                Directory.CreateDirectory(_bufferDir);
-                _record.AddCreated(_bufferDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Logger.Warn($"ReplayBuffer: could not create cache folder '{_bufferDir}': {ex.Message}");
-                BufferError?.Invoke(this, L.T("Pufferordner konnte nicht angelegt werden. Prüfe Pfad und Schreibrechte.",
-                                             "Could not create the cache folder. Check the path and write permissions."));
-                return;
-            }
+            Logger.Warn($"ReplayBuffer: buffer folder '{_bufferDir}' is not usable, only the RAM is left - {problem}");
         }
 
         // A moved buffer folder: the new one starts fresh, the old one (gigabytes at 30 minutes) is emptied.
-        bool folderMoved = HandleBufferFolderChange();
+        bool folderMoved = _folderProblem is null && HandleBufferFolderChange();
 
         // Resolve the single capture plan (video monitor + audio route) FIRST, so
         // we can tell whether the capture target changed across a warm restart.
@@ -580,6 +614,8 @@ public sealed class ReplayBufferService : IDisposable
 
         // RAM or disk for this run, then: does the lookback fit there? Decided before anything is started.
         _stopCause = null;
+        _dropDiskRing = false;
+        _diskGrowth.Reset();
         var storage = DecideStorage(clearHistory);
         bool memoryMode = storage.Kind == BufferStorageKind.Memory && _memory is not null;
         if (memoryMode)
@@ -588,7 +624,17 @@ public sealed class ReplayBufferService : IDisposable
             _diskLimited = false;
             _diskCause = null;
         }
-        else if (!DecideDiskPlan(plan)) return;
+        else if (_folderProblem is { } unusable)
+        {
+            BufferError?.Invoke(this, unusable);
+            return;
+        }
+        else if (!DecideDiskPlan(plan))
+        {
+            // A warm restart on a drive that filled up: the ring of the run before is of no use any more, and it is in the way.
+            if (_stopCause is { } full) DropDiskRing(full);
+            return;
+        }
 
         CurrentPlan = plan;
         _lastStartedSource = plan.Source;
@@ -605,15 +651,21 @@ public sealed class ReplayBufferService : IDisposable
         _audio = new AudioTrackSet(_settings.Current, plan.SysMode, plan.AudioPid);
         AudioWarning = null;
         int captureGeneration = _generation;
-        _audio.SourceFailed += reason => SourceFailed(captureGeneration, reason);
-        IReadOnlyList<string>? audioArgs = null;
-        if (_audio.HasAnyAudio())
+        _audio.SourceFailed += reason => SourceFailed(captureGeneration, reason, audio: true);
+        IReadOnlyList<string>? audioArgs = TakeSilentAudio();
+        if (audioArgs is not null)
+        {
+            _audio.Dispose();
+            _audio = null;
+        }
+        else if (_audio.HasAnyAudio())
         {
             bool ok = _audio.Start();
             AudioWarning = _audio.LastError;
             if (ok)
             {
                 audioArgs = _audio.PipeArgs;
+                _audioTracks = audioArgs.Count;
             }
             else
             {
@@ -645,7 +697,7 @@ public sealed class ReplayBufferService : IDisposable
                     // needs a fixed WxH, so re-resolve + restart (history-
                     // preserving; falls back to monitor if the window is gone).
                     Logger.Info($"ReplayBuffer: WGC-Ziel ungültig ({reason}) — richte neu aus");
-                    SourceFailed(captureGeneration, reason);
+                    WindowTargetLost(captureGeneration, reason, ownWgcLocal.Failed);
                 };
                 _wgc.Start();
             }
@@ -705,7 +757,7 @@ public sealed class ReplayBufferService : IDisposable
             SegmentVisibility.ShowGeneration(_bufferDir, ownGeneration);
         }
         // Empty in RAM mode, the hidden ring in disk mode: nothing to look at in Explorer either way - if the folder is ours.
-        SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
+        if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
 
         _ffmpeg = new FFmpegService();
         if (!_ffmpeg.IsAvailable())
@@ -1060,16 +1112,15 @@ public sealed class ReplayBufferService : IDisposable
         long videoBps = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, source);
         long segBytes = DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(segSec, videoBps), observedBps, segSec);
         long required = DiskPlan.RequiredBytes(durationSeconds, segSec, segBytes);
-        if (!DiskProbe.TryGetFreeSpace(dir, out long free, out string drive, out string volume))
+        if (!ProbeFreeSpace(dir, out long free, out string drive, out string volume))
             return new DiskForecast(durationSeconds, required, 0, "", false,
                 new DiskDecision(0, false, true, required, 0));
 
-        // Our own segments in the folder are freed again when pruned - they count as usable.
-        if (!TryOwnedCacheBytes(dir, out long occupied, allowMissing: true))
+        // Our own segments on this volume are freed again when pruned - they count as usable.
+        if (!TryReclaimableBytes(dir, volume, out long occupied))
             return new DiskForecast(durationSeconds, required, free, drive, false, new DiskDecision(0, false, true, required, 0));
         var rb = _settings.Current.ReplayBuffer;
-        long usable = DiskPlan.HeadroomBytes +
-            DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
+        long usable = DiskPlan.PlanningRoom(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
         var decision = DiskPlan.Decide(durationSeconds, segSec, segBytes, usable);
         return new DiskForecast(durationSeconds, required, free, drive, true, decision,
             decision.Shortened || decision.CannotStart
@@ -1159,13 +1210,22 @@ public sealed class ReplayBufferService : IDisposable
            && (!BufferFolderRules.IsDifferentFolder(dir, SettingsService.ExpandPath(PathRules.DefaultBufferFolder))
                || _record.WasCreated(dir));
 
-    private bool TryOwnedCacheBytes(string currentDirectory, out long bytes, bool allowMissing = false)
+    /// <summary>
+    /// What our own segments hold on <paramref name="volume"/> - the buffer folder there and old folders still waiting to be
+    /// emptied. An old folder on another drive gives nothing back here.
+    /// </summary>
+    private bool TryReclaimableBytes(string currentDirectory, string volume, out long bytes)
+        => TryOwnedCacheBytes(currentDirectory, out bytes, allowMissing: true, onlyVolume: volume);
+
+    private bool TryOwnedCacheBytes(string currentDirectory, out long bytes, bool allowMissing = false, string? onlyVolume = null)
     {
         if (!DiskProbe.TryCacheBytes(currentDirectory, out bytes, allowMissing)) return false;
         foreach (var oldDir in _record.ReadPending())
         {
             if (!BufferFolderRules.IsDifferentFolder(oldDir, currentDirectory) ||
                 !IsOurFolder(oldDir) || !SafeCacheLocation(oldDir)) continue;
+            if (onlyVolume is not null && !(ProbeFreeSpace(oldDir, out _, out _, out string oldVolume)
+                && string.Equals(oldVolume, onlyVolume, StringComparison.OrdinalIgnoreCase))) continue;
             if (!DiskProbe.TryCacheBytes(oldDir, out long oldBytes, allowMissing: true)) return false;
             if (oldBytes > long.MaxValue - bytes) return false;
             bytes += oldBytes;
@@ -1189,12 +1249,31 @@ public sealed class ReplayBufferService : IDisposable
     /// </summary>
     public StorageDecision PlanStorage(int durationSeconds)
     {
+        var (ram, budget, recentLowMemory) = StorageInputs(coldStart: _memory is null);
+        return ChooseStorage(durationSeconds, budget, ram, recentLowMemory, out _);
+    }
+
+    /// <summary>
+    /// <see cref="BufferStoragePlanner.Decide"/> with the current settings; when Automatic lands on a drive that cannot hold
+    /// the whole length, the storage that holds more (<see cref="BufferStoragePlanner.LongerOf"/>).
+    /// </summary>
+    /// <param name="drive">The buffer drive when it was looked at, otherwise empty.</param>
+    private StorageDecision ChooseStorage(int lookback, long budget, RamStatus? ram, bool recentLowMemory, out string drive)
+    {
         var s = _settings.Current;
         var rb = s.ReplayBuffer;
-        var (ram, budget, recentLowMemory) = StorageInputs(coldStart: _memory is null);
-        return BufferStoragePlanner.Decide(rb.StorageMode, MpegTs.SupportsCodec(s.Video.Codec), durationSeconds,
-            Math.Max(1, rb.SegmentDurationSeconds), FFmpegCommandBuilder.MaxEffectiveBitrate(s), ExpectedAudioTracks(s),
-            budget, ram, recentLowMemory);
+        drive = "";
+        var d = Decide(rb.StorageMode);
+        if (rb.StorageMode != BufferStorageMode.Auto || d.Kind != BufferStorageKind.Disk
+            || d.Reason == StorageReason.CodecUnsupported) return d;
+        var forecast = Forecast(lookback);
+        drive = forecast.Drive;
+        int diskSeconds = _folderProblem is null && forecast.Known ? forecast.Decision.EffectiveSeconds : 0;
+        return BufferStoragePlanner.LongerOf(d, diskSeconds, Decide(BufferStorageMode.Memory));
+
+        StorageDecision Decide(BufferStorageMode mode)
+            => BufferStoragePlanner.Decide(mode, MpegTs.SupportsCodec(s.Video.Codec), lookback, Math.Max(1, rb.SegmentDurationSeconds),
+                FFmpegCommandBuilder.MaxEffectiveBitrate(s), ExpectedAudioTracks(s), budget, ram, recentLowMemory);
     }
 
     /// <summary>
@@ -1218,7 +1297,7 @@ public sealed class ReplayBufferService : IDisposable
     private (RamStatus? Ram, long Budget, bool RecentLowMemory) StorageInputs(bool coldStart)
     {
         var rb = _settings.Current.ReplayBuffer;
-        var measured = PhysicalMemory.Read();
+        var measured = ReadRam();
         var ram = BufferStoragePlanner.WithOwnRing(measured, _memory?.BytesInUse ?? 0);
         long budget = (long)BufferStoragePlanner.EffectiveMaxMemoryMB(rb.MaxMemoryMB, ram?.TotalBytes ?? 0) << 20;
         bool recent = coldStart && rb.StorageMode == BufferStorageMode.Auto
@@ -1258,8 +1337,7 @@ public sealed class ReplayBufferService : IDisposable
         }
 
         var (ram, budget, recentLowMemory) = StorageInputs(coldStart);
-        bool codecOk = MpegTs.SupportsCodec(s.Video.Codec);
-        var d = BufferStoragePlanner.Decide(rb.StorageMode, codecOk, lookback, seg, video, tracks, budget, ram, recentLowMemory);
+        var d = ChooseStorage(lookback, budget, ram, recentLowMemory, out string fullDrive);
 
         if (d.Reason == StorageReason.CodecUnsupported && rb.StorageMode != BufferStorageMode.Disk && !_codecFallbackLogged)
         {
@@ -1286,13 +1364,27 @@ public sealed class ReplayBufferService : IDisposable
             else _memory.SetBudget(d.BudgetBytes);
             _memoryCapSeconds = d.Shortened ? d.LookbackSeconds : 0;
             _memoryLimited = d.Shortened;
-            // Only a RAM ring that is short of free RAM says LowMemory; every other shortening is the limit of the settings.
+            // A budget below the RAM limit of the settings is what the free RAM left of it.
             _memoryCause = !d.Shortened ? null
-                : d.Reason == StorageReason.LowMemory ? new LimitCause(LookbackLimit.LowRam, ram?.AvailableBytes ?? 0)
+                : d.BudgetBytes < budget ? new LimitCause(LookbackLimit.LowRam, ram?.AvailableBytes ?? 0)
                 : new LimitCause(LookbackLimit.RamLimit, budget);
             _memoryCutUtc = DateTime.MinValue;
             _memoryCutGen2 = -1;
-            if (d.Shortened && !_lowMemoryAnnounced)
+            _memoryGrowth.Reset();
+            if (d.Shortened && d.Reason == StorageReason.DiskTooSmall)
+            {
+                if (!_diskCutAnnounced)
+                {
+                    _diskCutAnnounced = true;
+                    string where = fullDrive.Length > 0 ? fullDrive : L.T("dem Pufferlaufwerk", "the buffer drive");
+                    string why = _folderProblem ?? L.T($"Auf {where} ist zu wenig Platz für {DurationText.Format(lookback)} Rückblick.",
+                                                       $"There is too little space on {where} for a {DurationText.Format(lookback)} lookback.");
+                    BufferInfo?.Invoke(this, why + L.T(
+                        $" Der Buffer nutzt deshalb den Arbeitsspeicher und hält {DurationText.Format(d.LookbackSeconds)}.",
+                        $" The buffer uses the RAM instead and keeps {DurationText.Format(d.LookbackSeconds)}."));
+                }
+            }
+            else if (d.Shortened && !_lowMemoryAnnounced)
             {
                 _lowMemoryAnnounced = true;
                 BufferInfo?.Invoke(this, L.T(
@@ -1352,7 +1444,34 @@ public sealed class ReplayBufferService : IDisposable
         feed.Dispose();
     }
 
-    private void SourceFailed(int generation, string reason)
+    /// <summary>
+    /// The captured window is not what the run started with. A new size (F5 to fullscreen, a resolution change in the game's
+    /// menu) or a closed window is everyday life: the buffer restarts on the new target, without a message and without a limit.
+    /// Only a capture that broke counts as a failed source.
+    /// </summary>
+    private void WindowTargetLost(int generation, string reason, bool failed)
+    {
+        if (failed) SourceFailed(generation, reason);
+        else if (generation == Volatile.Read(ref _generation)) RequestRestart();
+    }
+
+    /// <summary>
+    /// The silent inputs of a run whose sound failed too often, one per track so its footage still joins the footage before;
+    /// null for every other run. Taken once: the restart after this one tries the sound again.
+    /// </summary>
+    private IReadOnlyList<string>? TakeSilentAudio()
+    {
+        if (_soundOffReason is not { } reason) return null;
+        _soundOffReason = null;
+        AudioWarning = reason;
+        return Enumerable.Repeat(FFmpegCommandBuilder.SilentAudioInput, Math.Max(1, _audioTracks)).ToList();
+    }
+
+    /// <summary>
+    /// A source of the running capture failed: restart, at most three times a minute. Then the picture is given up - but a
+    /// sound source never takes the picture with it, the buffer goes on silently.
+    /// </summary>
+    private void SourceFailed(int generation, string reason, bool audio = false)
     {
         _ = Task.Run(async () =>
         {
@@ -1361,10 +1480,24 @@ public sealed class ReplayBufferService : IDisposable
             {
                 if (!_wantedOn || !IsRunning || generation != _generation || _faultedGeneration == generation) return;
                 _faultedGeneration = generation;
-                if (_sourceRecovery.TryTake(DateTime.UtcNow))
+                if ((audio ? _audioRecovery : _sourceRecovery).TryTake(Clock()))
                 {
+                    if (audio) _soundOffAnnounced = false;   // a new episode
                     BufferInfo?.Invoke(this, L.T($"Aufnahmequelle ausgefallen, Buffer startet neu: {reason}",
                                                 $"Capture source failed, restarting buffer: {reason}"));
+                    RequestRestart();
+                }
+                else if (audio)
+                {
+                    Logger.Warn($"ReplayBuffer: the sound failed again ({reason}) - going on without it until the next restart");
+                    _soundOffReason = reason;
+                    if (!_soundOffAnnounced)
+                    {
+                        _soundOffAnnounced = true;
+                        BufferError?.Invoke(this, L.T(
+                            $"Der Ton ist mehrmals ausgefallen ({reason}). Der Buffer nimmt ohne Ton weiter auf und versucht es beim nächsten Neustart des Buffers wieder.",
+                            $"The sound failed several times ({reason}). The buffer keeps recording without sound and tries it again the next time it restarts."));
+                    }
                     RequestRestart();
                 }
                 else
@@ -2596,12 +2729,13 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>
-    /// Low-RAM guard of the RAM ring: below the safety floor (max(1.5 GiB, 10 %) free) the ring gives back the difference,
-    /// oldest footage first, and the lookback shortens - one toast per session - instead of the game running out of memory.
-    /// The freed blocks are collected at once (otherwise the OS sees nothing freed), and a second cut needs both a settle
-    /// time and a gen-2 collection since the last one - without that hysteresis the guard kept cutting every tick for memory
-    /// that was already free but not yet collected. The budget is never raised again within the run; a cut below the
-    /// configured length is remembered, and Auto uses the disk at the next cold start (<see cref="StorageInputs"/>).
+    /// Low-RAM guard of the RAM ring: below the safety floor (<see cref="BufferStoragePlanner.SafetyFloorBytes"/>) the ring
+    /// gives back the difference, oldest footage first, and the lookback shortens - one toast per session - instead of the
+    /// game running out of memory. The freed blocks are collected at once (otherwise the OS sees nothing freed), and a second
+    /// cut needs both a settle time and a gen-2 collection since the last one - without that hysteresis the guard kept
+    /// cutting every tick for memory that was already free but not yet collected. Once there is room again for a while the
+    /// lookback grows back (<see cref="GrowMemory"/>). A cut below the configured length is remembered until then, and Auto
+    /// prefers the disk at a cold start in between (<see cref="StorageInputs"/>).
     /// Runs from one loop at a time (maintenance while recording, the pause guard while suspended).
     /// </summary>
     private void GuardMemory()
@@ -2609,40 +2743,106 @@ public sealed class ReplayBufferService : IDisposable
         if (Interlocked.CompareExchange(ref _guarding, 1, 0) != 0) return;
         try
         {
-            var mem = _memory;
-            if (mem is null) return;
-            var now = DateTime.UtcNow;
-            if (_memoryCutGen2 >= 0 && (now - _memoryCutUtc < MemoryCutSettle || GC.CollectionCount(2) <= _memoryCutGen2))
-                return;
-            if (PhysicalMemory.Read() is not { } ram) return;
-            var s = _settings.Current;
-            int seg = Math.Max(1, _runningRing.SegmentSeconds);
-            long video = FFmpegCommandBuilder.MaxEffectiveBitrate(s);
-            int tracks = ExpectedAudioTracks(s);
-            long minimum = BufferStoragePlanner.EstimateRingBytes(DurationText.MinSeconds, seg, video, tracks);
-            if (BufferStoragePlanner.ShrinkBudget(mem.BudgetBytes, mem.BytesInUse, ram, minimum) is not { } budget) return;
-
-            long freed = mem.SetBudget(budget);
-            mem.TrimPool();
-            _memoryCutUtc = now;
-            _memoryCutGen2 = GC.CollectionCount(2);
-            CollectFreedMemory();
-
-            int seconds = BufferStoragePlanner.LookbackForBytes(budget, RingLookbackSeconds, seg, video, tracks);
-            int cap = _memoryCapSeconds;
-            if (cap == 0 || seconds < cap) _memoryCapSeconds = seconds;
-            _memoryLimited = true;
-            _memoryCause = new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
-            if (EffectiveDurationSeconds < RingLookbackSeconds) _record.WriteLowMemory(now);
-            Logger.Warn($"RAM buffer: only {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free (floor {DiskPlan.FormatBytes(BufferStoragePlanner.SafetyFloorBytes(ram.TotalBytes))}) - " +
-                        $"budget {DiskPlan.FormatBytes(budget)}, freed {DiskPlan.FormatBytes(freed)}, lookback {DurationText.Format(EffectiveDurationSeconds)}");
-            if (_lowMemoryAnnounced) return;
-            _lowMemoryAnnounced = true;
-            BufferInfo?.Invoke(this, L.T(
-                $"Wenig freier Arbeitsspeicher — der Replay-Buffer gibt RAM frei und hält nur noch {DurationText.Format(EffectiveDurationSeconds)} Rückblick, damit das Spiel genug hat. Beim nächsten Start nutzt „Automatisch“ die Festplatte.",
-                $"Low free RAM — the replay buffer gives memory back and keeps only {DurationText.Format(EffectiveDurationSeconds)} of lookback so the game has enough. “Automatic” uses the disk from the next start on."));
+            // A (re)start decides about store and budget itself; a cut next to it would leave the cap of one decision with
+            // the budget of the other. Skipping a tick is enough: the next one is three seconds away.
+            if (!_lifecycleLock.Wait(0)) return;
+            try { CheckMemory(); }
+            finally { _lifecycleLock.Release(); }
         }
         finally { Interlocked.Exchange(ref _guarding, 0); }
+    }
+
+    // Assumes _lifecycleLock is held.
+    private void CheckMemory()
+    {
+        var mem = _memory;
+        if (mem is null) return;
+        var now = Clock();
+        if (_memoryCutGen2 >= 0 && (now - _memoryCutUtc < MemoryCutSettle || GC.CollectionCount(2) <= _memoryCutGen2))
+            return;
+        if (ReadRam() is not { } ram) return;
+        var s = _settings.Current;
+        int seg = Math.Max(1, _runningRing.SegmentSeconds);
+        // What the ring really records, not the largest monitor: a Full HD game next to an ultrawide holds more seconds in
+        // the same bytes. Paused for a recording there is no plan, the ring still holds the last source.
+        long video = FFmpegCommandBuilder.EffectiveBitrate(s, CurrentPlan?.Source ?? _lastStartedSource);
+        int tracks = ExpectedAudioTracks(s);
+        long minimum = BufferStoragePlanner.EstimateRingBytes(DurationText.MinSeconds, seg, video, tracks);
+        if (BufferStoragePlanner.ShrinkBudget(mem.BudgetBytes, mem.BytesInUse, ram, minimum) is not { } budget)
+        {
+            if (_memoryCause is { Reason: LookbackLimit.LowRam } cause) _memoryCause = cause with { Bytes = ram.AvailableBytes };
+            GrowMemory(mem, now, ram, seg, video, tracks);
+            return;
+        }
+
+        long freed = mem.SetBudget(budget);
+        mem.TrimPool();
+        _memoryGrowth.Reset();
+        _memoryCutUtc = now;
+        _memoryCutGen2 = GC.CollectionCount(2);
+        CollectFreedMemory();
+
+        int seconds = BufferStoragePlanner.LookbackForBytes(budget, RingLookbackSeconds, seg, video, tracks);
+        int cap = _memoryCapSeconds;
+        if (cap == 0 || seconds < cap) _memoryCapSeconds = seconds;
+        _memoryLimited = EffectiveDurationSeconds < RingLookbackSeconds;
+        _memoryCause = new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
+        if (_memoryLimited) _record.WriteLowMemory(now);
+        Logger.Warn($"RAM buffer: only {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free (floor {DiskPlan.FormatBytes(BufferStoragePlanner.SafetyFloorBytes(ram.TotalBytes))}) - " +
+                    $"budget {DiskPlan.FormatBytes(budget)}, freed {DiskPlan.FormatBytes(freed)}, lookback {DurationText.Format(EffectiveDurationSeconds)}");
+        if (!_memoryLimited || _lowMemoryAnnounced) return;
+        _lowMemoryAnnounced = true;
+        BufferInfo?.Invoke(this, L.T(
+            $"Wenig freier Arbeitsspeicher: Der Replay-Buffer gibt RAM frei und hält nur noch {DurationText.Format(EffectiveDurationSeconds)} Rückblick, damit das Spiel genug hat. Sobald wieder genug frei ist, wird der Rückblick von selbst länger.",
+            $"Low free RAM: the replay buffer gives memory back and keeps only {DurationText.Format(EffectiveDurationSeconds)} of lookback so the game has enough. The lookback grows again by itself once enough RAM is free."));
+    }
+
+    /// <summary>
+    /// The way back after a cut (or after a start with too little free RAM): when there was room for a longer lookback for
+    /// a whole minute (<see cref="GrowthWindow"/>), the ring gets the budget for it - up to the configured length and the RAM
+    /// limit of the settings, as a fresh start would decide. Not while a clip is saved: its pins count against the budget.
+    /// Assumes _lifecycleLock is held.
+    /// </summary>
+    private void GrowMemory(MemorySegmentStore mem, DateTime now, RamStatus ram, int seg, long video, int tracks)
+    {
+        var s = _settings.Current;
+        long limit = (long)BufferStoragePlanner.EffectiveMaxMemoryMB(s.ReplayBuffer.MaxMemoryMB, ram.TotalBytes) << 20;
+        int current = EffectiveDurationSeconds;
+        if (mem.BudgetBytes >= limit && current >= RingLookbackSeconds) return;
+
+        // The ceiling is estimated like the start does it (the largest monitor), so both end up at the same length.
+        int ceiling = BufferStoragePlanner.LookbackForBytes(limit, RingLookbackSeconds, seg, FFmpegCommandBuilder.MaxEffectiveBitrate(s), tracks);
+        int seconds = _memoryGrowth.Observe(now, BufferStoragePlanner.GrowTo(current, mem.BudgetBytes, ceiling, limit,
+            mem.BytesInUse, ram, seg, video, tracks));
+        if (seconds == 0 || Volatile.Read(ref _saving) != 0) return;
+        _memoryGrowth.Reset();
+
+        long budget = seconds >= ceiling ? limit : Math.Min(limit, BufferStoragePlanner.EstimateRingBytes(seconds, seg, video, tracks));
+        mem.SetBudget(budget);
+        bool full = seconds >= RingLookbackSeconds;
+        _memoryCapSeconds = full ? 0 : seconds;
+        _memoryLimited = !full;
+        _memoryCause = full ? null
+            : seconds >= ceiling ? new LimitCause(LookbackLimit.RamLimit, limit)
+            : new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
+        // The shortage is over: nothing is left to warn the next start about.
+        if (full) _record.WriteLowMemory(null);
+        ApplyRingLength();
+        Logger.Info($"RAM buffer: {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free for {GrowthWindow.QuietTime.TotalSeconds:0} s - " +
+                    $"lookback {DurationText.Format(current)} -> {DurationText.Format(EffectiveDurationSeconds)}, budget {DiskPlan.FormatBytes(budget)}");
+    }
+
+    /// <summary>
+    /// The lookback changed while ffmpeg runs. That needs no restart: the segment muxer runs without a wrap and the RAM ring
+    /// has none, so the length is only what saves pick from (the epoch's ring), what prune keeps and the age limit of the
+    /// RAM ring. Assumes _lifecycleLock is held.
+    /// </summary>
+    private void ApplyRingLength()
+    {
+        var ring = RingPlan.Create(EffectiveDurationSeconds, _runningRing.SegmentSeconds);
+        _runningRing = ring;
+        if (_epoch is { } epoch) _epoch = epoch with { Ring = ring };
+        _memory?.SetAgeLimit(TimeSpan.FromSeconds(SegmentRetention.AgeWindowSeconds(ring, ring)));
     }
 
     private void StartWatchdog()
@@ -2669,7 +2869,7 @@ public sealed class ReplayBufferService : IDisposable
                         if (DiskProbe.TryGetFreeSpace(_bufferDir, out long freeStalled, out string driveStalled)
                             && freeStalled < DiskPlan.CriticalBytes)
                         {
-                            await StopForFullDiskAsync(driveStalled).ConfigureAwait(false);
+                            await StopForFullDiskAsync(driveStalled, freeStalled).ConfigureAwait(false);
                             return;
                         }
                         var action = DecideStall(delivered, stalledFor);
@@ -2695,7 +2895,7 @@ public sealed class ReplayBufferService : IDisposable
 
                     PruneOldSegments();
                     // Something of the user's appeared in our hidden folder: it becomes visible again.
-                    SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
+                    if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
 
                     // The RAM ring has a hard budget and no files; its free-RAM guard runs in the maintenance loop.
                     if (_epoch?.Memory is not null) continue;
@@ -2737,54 +2937,160 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>Stops the buffer for good (Enabled stays as the user set it) and says why.</summary>
-    private async Task StopForFullDiskAsync(string drive)
+    private async Task StopForFullDiskAsync(string drive, long freeBytes)
     {
         Logger.Warn($"Replay buffer: drive {drive} is almost full - stopping the buffer.");
         await StopAsync().ConfigureAwait(false);
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // Unless somebody started it again in between: then this is the new run's folder.
+            if (!IsRunning && !_wantedOn) DropDiskRing(new LimitCause(LookbackLimit.DriveFull, freeBytes, drive));
+        }
+        finally { _lifecycleLock.Release(); }
         BufferError?.Invoke(this, FullDiskMessage(drive));
     }
 
-    // Account for the next poll and the five-second graceful FFmpeg stop.
-    private long WriterHeadroom(int segmentSeconds)
-    {
-        long bitRate = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source);
-        long estimated = DiskPlan.EstimateSegmentBytes(segmentSeconds, bitRate);
-        long observed = DiskPlan.SegmentBytes(estimated,
-            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == _generation, 12)), segmentSeconds);
-        int seconds = Math.Max(8, 2 * segmentSeconds);
-        return (long)Math.Ceiling(observed * ((double)seconds / segmentSeconds)) + SaveWriteMargin;
-    }
+    private long WriterHeadroom(int segmentSeconds) => DiskPlan.WriterHeadroom(segmentSeconds, PlannedSegmentBytes(segmentSeconds));
 
+    /// <summary>
+    /// The disk ring against its two limits, every second: when the next segments would cross the size limit or the free-space
+    /// reserve, the lookback is shortened to what fits and the oldest segments go (<see cref="ShortenDiskRing"/>); with room
+    /// again for a while it grows back (<see cref="GrowDiskRing"/>). Only when not even the shortest length fits - or the
+    /// space cannot be measured any more - the buffer stops. Returns true when the run is over.
+    /// </summary>
     private async Task<bool> GuardDiskAsync(BufferEpoch epoch, CancellationToken token)
     {
         var rb = _settings.Current.ReplayBuffer;
-        bool measured = DiskProbe.TryGetFreeSpace(epoch.BufferDir, out long free, out _, out string volume);
+        bool measured = ProbeFreeSpace(epoch.BufferDir, out long free, out string drive, out string volume);
         measured = TryOwnedCacheBytes(epoch.BufferDir, out long occupied) && measured;
+        free -= ReservedOutputBytes(volume);
+        int seg = Math.Max(1, epoch.Ring.SegmentSeconds);
         if (measured)
         {
             Interlocked.Exchange(ref _diskRingBytes, occupied);
-            long allowance = DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied,
-                rb.MaxDiskMB, rb.MinimumFreeDiskMB);
-            if (allowance >= WriterHeadroom(Math.Max(1, epoch.Ring.SegmentSeconds))) return false;
+            long allowance = DiskPlan.WriteAllowance(free, occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
+            if (allowance >= WriterHeadroom(seg))
+            {
+                GrowDiskRing(epoch, free, drive, volume);
+                return false;
+            }
         }
 
         await _lifecycleLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
             if (token.IsCancellationRequested || !ReferenceEquals(epoch, _epoch) || !IsRunning) return true;
+            LimitCause? cause = null;
+            if (measured && TryReclaimableBytes(epoch.BufferDir, volume, out long own))
+            {
+                cause = DiskPlan.LimitOf(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB, drive);
+                if (ShortenDiskRing(seg, free, own, cause)) return false;
+            }
             CancelDebounce();
             _wantedOn = _autoRestartPending = _waitingForDisplay = false;
             await StopCoreAsync().ConfigureAwait(false);
             _storage = null;
             _storageKey = null;
-            BufferError?.Invoke(this, measured
-                ? L.T("Festplattenpuffer gestoppt: Cachelimit oder Speicherreserve erreicht.",
-                      "Disk buffer stopped: cache limit or free-space reserve reached.")
-                : L.T("Festplattenpuffer gestoppt: Speicherplatz unbekannt.",
-                      "Disk buffer stopped: space could not be measured."));
+            if (cause is not null) DropDiskRing(cause);
+            string shortest = DurationText.Format(DurationText.MinSeconds);
+            BufferError?.Invoke(this, cause switch
+            {
+                null => L.T("Festplattenpuffer gestoppt: Speicherplatz unbekannt.",
+                            "Disk buffer stopped: space could not be measured."),
+                { Reason: LookbackLimit.DiskLimit } => L.T(
+                    $"Buffer gestoppt: Das Festplatten-Limit von {DiskPlan.FormatBytes(cause.Bytes)} reicht nicht einmal für {shortest} Rückblick. Limit unter Video erhöhen und den Buffer wieder einschalten.",
+                    $"Buffer stopped: the disk limit of {DiskPlan.FormatBytes(cause.Bytes)} does not even hold {shortest} of lookback. Raise the limit under Video and turn the buffer back on."),
+                _ => L.T(
+                    $"Buffer gestoppt: Auf {drive} ist nicht einmal für {shortest} Rückblick Platz ({DiskPlan.FormatBytes(Math.Max(0, cause.Bytes))} frei, {DiskPlan.FormatBytes((long)rb.MinimumFreeDiskMB << 20)} bleiben laut Einstellung frei). Platz schaffen und den Buffer wieder einschalten.",
+                    $"Buffer stopped: {drive} has no room for even {shortest} of lookback ({DiskPlan.FormatBytes(Math.Max(0, cause.Bytes))} free, {DiskPlan.FormatBytes((long)rb.MinimumFreeDiskMB << 20)} stay free by your settings). Free some space and turn the buffer back on.")
+            });
             return true;
         }
         finally { _lifecycleLock.Release(); }
+    }
+
+    /// <summary>What one segment weighs on the disk: the estimate for the running source, corrected by what this run wrote.</summary>
+    private long PlannedSegmentBytes(int seg)
+        => DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(seg, FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source)),
+            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == _generation, 12)), seg);
+
+    /// <summary>
+    /// Shortens the running disk ring to the longest offered length that fits and deletes what no longer belongs to it.
+    /// False = not even the shortest fits, the buffer has to stop. Assumes _lifecycleLock is held.
+    /// </summary>
+    private bool ShortenDiskRing(int seg, long free, long own, LimitCause cause)
+    {
+        // A clip that is being written holds the very segments that would have to go: shortening frees nothing until it is
+        // done, and doing it every second would end in a stop. The reserve covers these seconds; a drive that is really full
+        // cannot wait.
+        if (Volatile.Read(ref _saving) != 0 && free >= DiskPlan.LowSpaceBytes) return true;
+
+        var rb = _settings.Current.ReplayBuffer;
+        int current = EffectiveDurationSeconds;
+        int seconds = DiskPlan.LongestBelow(current, seg, PlannedSegmentBytes(seg),
+            DiskPlan.PlanningRoom(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB));
+        if (seconds == 0) return false;
+
+        _diskGrowth.Reset();
+        _diskCapSeconds = _lastAnnouncedCap = seconds;
+        _diskLimited = true;
+        _diskCause = cause;
+        ApplyRingLength();
+        PruneOldSegments();
+        Logger.Warn($"Disk buffer: {DiskPlan.FormatBytes(free)} free on {cause.Drive}, ring {DiskPlan.FormatBytes(own)} ({cause.Reason}) - " +
+                    $"lookback {DurationText.Format(current)} -> {DurationText.Format(seconds)}");
+        if (_diskCutAnnounced) return true;
+        _diskCutAnnounced = true;
+        BufferInfo?.Invoke(this, cause.Reason == LookbackLimit.DiskLimit
+            ? L.T($"Das Festplatten-Limit von {DiskPlan.FormatBytes(cause.Bytes)} ist erreicht: Der Buffer hält nur noch {DurationText.Format(seconds)} Rückblick.",
+                  $"The disk limit of {DiskPlan.FormatBytes(cause.Bytes)} is reached: the buffer keeps only {DurationText.Format(seconds)} of lookback.")
+            : L.T($"Auf {cause.Drive} wird der Platz knapp: Der Buffer hält nur noch {DurationText.Format(seconds)} Rückblick. Sobald wieder genug frei ist, wird der Rückblick von selbst länger.",
+                  $"{cause.Drive} is running out of space: the buffer keeps only {DurationText.Format(seconds)} of lookback. It grows again by itself once enough space is free."));
+        return true;
+    }
+
+    /// <summary>
+    /// The way back after <see cref="ShortenDiskRing"/> or a start on a tight drive: a minute with room for a longer lookback
+    /// (<see cref="GrowthWindow"/>) and the ring grows, up to the configured length. No restart, no footage lost.
+    /// </summary>
+    private void GrowDiskRing(BufferEpoch epoch, long free, string drive, string volume)
+    {
+        if (!_diskLimited || !TryReclaimableBytes(epoch.BufferDir, volume, out long own)) return;
+        var rb = _settings.Current.ReplayBuffer;
+        int seg = Math.Max(1, epoch.Ring.SegmentSeconds);
+        int seconds = _diskGrowth.Observe(Clock(), DiskPlan.GrowTo(EffectiveDurationSeconds, RingLookbackSeconds, seg,
+            PlannedSegmentBytes(seg), free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB));
+        if (_diskCause is { Reason: LookbackLimit.DriveFull } cause) _diskCause = cause with { Bytes = free };
+        // Not while a clip is written, and not next to a (re)start, which plans for itself; the next second is soon enough.
+        if (seconds == 0 || Volatile.Read(ref _saving) != 0 || !_lifecycleLock.Wait(0)) return;
+        try
+        {
+            if (!ReferenceEquals(epoch, _epoch) || !IsRunning) return;
+            _diskGrowth.Reset();
+            int current = EffectiveDurationSeconds;
+            _diskCapSeconds = seconds;
+            _diskLimited = seconds < RingLookbackSeconds;
+            _diskCause = _diskLimited ? DiskPlan.LimitOf(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB, drive) : null;
+            _lastAnnouncedCap = _diskLimited ? seconds : -1;
+            ApplyRingLength();
+            Logger.Info($"Disk buffer: {DiskPlan.FormatBytes(free)} free on {drive} for {GrowthWindow.QuietTime.TotalSeconds:0} s - " +
+                        $"lookback {DurationText.Format(current)} -> {DurationText.Format(EffectiveDurationSeconds)}");
+        }
+        finally { _lifecycleLock.Release(); }
+    }
+
+    /// <summary>
+    /// After a stop for lack of space: the status says why, and the segments go at once - they are useless without a running
+    /// buffer and exactly the space that is missing. What a save still reads goes when it is done (<see cref="PruneAfterSave"/>).
+    /// Assumes _lifecycleLock is held.
+    /// </summary>
+    private void DropDiskRing(LimitCause cause)
+    {
+        _stopCause = cause;
+        _dropDiskRing = true;
+        PruneOldSegments();
+        Interlocked.Exchange(ref _diskRingBytes, 0);
     }
 
     /// <summary>
@@ -2816,6 +3122,12 @@ public sealed class ReplayBufferService : IDisposable
         {
             var files = new DirectoryInfo(directory).EnumerateFiles("seg_*.mp4")
                 .Where(fi => SegmentName.TryParse(fi.Name, out _, out _) && (fi.Attributes & FileAttributes.ReparsePoint) == 0).ToList();
+            if (_dropDiskRing)
+            {
+                foreach (var fi in files.Where(fi => _diskPins?.Contains(fi.FullName) != true))
+                    try { fi.Delete(); } catch { }
+                return;
+            }
             int currentGeneration = _generation;
             var open = files
                 .Select(fi => (File: fi, Parsed: SegmentName.TryParse(fi.Name, out int gen, out int index), Generation: gen, Index: index))
@@ -2901,7 +3213,7 @@ public sealed class ReplayBufferService : IDisposable
         var output = _settings.Current.Output;
         return PathRules.BufferFolderProblem(dir, PathRules.InstallDirectory) == FolderProblem.None
             && !PathRules.IsUnsafeBufferFolder(dir, output.ClipsFolder, output.ScreenshotsFolder)
-            && DiskProbe.NoReparseAncestors(dir);
+            && DiskProbe.IsNoLink(dir);
     }
 
     private int ClearBufferDir(string dir) => IsOurFolder(dir) && SafeCacheLocation(dir)

@@ -36,6 +36,16 @@ public static class DiskPlan
             : new LimitCause(LookbackLimit.DriveFull, freeBytes, drive);
     }
 
+    /// <summary>
+    /// What a new run may plan with (<see cref="Decide"/>'s usable bytes, <see cref="HeadroomBytes"/> included): the smaller of
+    /// the size limit and the space above the reserve. <paramref name="reclaimableBytes"/> - our own segments on that volume -
+    /// are given back while the new ring fills, so they count as free and not against the limit. <see cref="WriteAllowance"/>
+    /// answers a different question, what may be written on top of them: planning with it charged a running ring for itself
+    /// and shortened it at every warm restart.
+    /// </summary>
+    internal static long PlanningRoom(long freeBytes, long reclaimableBytes, int maxDiskMB, int minimumFreeDiskMB)
+        => HeadroomBytes + Math.Max(0, Math.Min((long)maxDiskMB << 20, freeBytes + reclaimableBytes - ((long)minimumFreeDiskMB << 20)));
+
     internal static long OutputWriteAllowance(bool sameVolume, long cacheFree, long outputFree,
         int minimumFreeDiskMB, long writerHeadroom)
         => sameVolume
@@ -45,6 +55,7 @@ public static class DiskPlan
     public const long HeadroomBytes = 1L << 30;      // must stay free once the ring is full (pre-start rule)
     public const long LowSpaceBytes = 512L << 20;    // runtime guard trigger
     public const long CriticalBytes = 128L << 20;    // stop the buffer
+    public const long WriteMarginBytes = 4L << 20;   // container indexes and the odd heavier second
     public const double Overhead = 1.10;             // container + CBR overshoot
     public const int PruneLagSeconds = 30;           // watchdog interval
     public const int AudioBitsPerSec = 192_000, EstimatedAudioTracks = 2;
@@ -87,8 +98,27 @@ public static class DiskPlan
         return plan.PickCount + RingPlan.Reserve + 3 + (int)Math.Ceiling((double)PruneLagSeconds / seg);
     }
 
+    /// <summary>
+    /// What the disk guard wants free below the limits before the next segments are written: the seconds until its next look
+    /// and ffmpeg's graceful stop.
+    /// </summary>
+    public static long WriterHeadroom(int segmentSeconds, long segmentBytes)
+    {
+        int seg = Math.Max(1, segmentSeconds);
+        return (long)Math.Ceiling(Math.Max(0, segmentBytes) * ((double)Math.Max(8, 2 * seg) / seg)) + WriteMarginBytes;
+    }
+
+    /// <summary>
+    /// The room a lookback needs below the limits. The full ring (without the prune lag of <see cref="RingSegments"/>) and
+    /// <see cref="WriterHeadroom"/> always fit in: a length planned tighter than the guard allows would be cut as soon as the
+    /// ring is full, grow back a minute later and be cut again.
+    /// </summary>
     public static long RequiredBytes(int durationSeconds, int segmentSeconds, long segmentBytes)
-        => (long)RingSegments(durationSeconds, segmentSeconds) * Math.Max(0, segmentBytes);
+    {
+        long bytes = Math.Max(0, segmentBytes);
+        long fullRing = (RingPlan.Create(durationSeconds, segmentSeconds).PickCount + RingPlan.Reserve + 3) * bytes;
+        return Math.Max(RingSegments(durationSeconds, segmentSeconds) * bytes, fullRing + WriterHeadroom(segmentSeconds, bytes));
+    }
 
     /// <summary>
     /// The configured length when it fits (required + headroom does not exceed what is usable); otherwise the
@@ -101,14 +131,41 @@ public static class DiskPlan
         if (requiredConfigured + HeadroomBytes <= usableBytes)
             return new DiskDecision(configuredSeconds, false, false, requiredConfigured, usableBytes);
 
+        int shorter = LongestBelow(configuredSeconds, segmentSeconds, segmentBytes, usableBytes);
+        return new DiskDecision(shorter, shorter > 0, shorter == 0, requiredConfigured, usableBytes);
+    }
+
+    /// <summary>The longest offered length below <paramref name="seconds"/> that fits; 0 = none.</summary>
+    public static int LongestBelow(int seconds, int segmentSeconds, long segmentBytes, long usableBytes)
+    {
         for (int i = DurationText.Choices.Length - 1; i >= 0; i--)
         {
             int candidate = DurationText.Choices[i];
-            if (candidate >= configuredSeconds) continue;
-            if (RequiredBytes(candidate, segmentSeconds, segmentBytes) + HeadroomBytes <= usableBytes)
-                return new DiskDecision(candidate, true, false, requiredConfigured, usableBytes);
+            if (candidate < seconds && RequiredBytes(candidate, segmentSeconds, segmentBytes) + HeadroomBytes <= usableBytes)
+                return candidate;
         }
-        return new DiskDecision(0, false, true, requiredConfigured, usableBytes);
+        return 0;
+    }
+
+    /// <summary>
+    /// Free space above the reserve that must be left over before a shortened disk ring grows. Other programs move the free
+    /// space all the time; a ring grown right up to the reserve would be shortened by the next download chunk. The size limit
+    /// needs no such distance, nobody but the ring uses it.
+    /// </summary>
+    public const long GrowReserveBytes = 1L << 30;
+
+    /// <summary>
+    /// The longest length between <paramref name="currentSeconds"/> and <paramref name="configuredSeconds"/> a shortened ring
+    /// may grow to; 0 = none. When to act on it is up to <see cref="GrowthWindow"/>.
+    /// </summary>
+    internal static int GrowTo(int currentSeconds, int configuredSeconds, int segmentSeconds, long segmentBytes,
+        long freeBytes, long reclaimableBytes, int maxDiskMB, int minimumFreeDiskMB)
+    {
+        if (currentSeconds >= configuredSeconds) return 0;
+        long usable = Math.Min(PlanningRoom(freeBytes, reclaimableBytes, maxDiskMB, minimumFreeDiskMB),
+            PlanningRoom(freeBytes - GrowReserveBytes, reclaimableBytes, int.MaxValue, minimumFreeDiskMB));
+        int to = Decide(configuredSeconds, segmentSeconds, segmentBytes, usable).EffectiveSeconds;
+        return to > currentSeconds ? to : 0;
     }
 
     /// <summary>"6,5 GB" in the current culture; GB = 1024^3 (the Status page always counted like this).</summary>
@@ -122,6 +179,8 @@ public static class DiskPlan
         return (bytes / (1024.0 * 1024)).ToString("F0", c) + " MB";
     }
 }
+
+internal delegate bool FreeSpaceProbe(string folder, out long freeBytes, out string drive, out string volume);
 
 /// <summary>Free space of the drive a folder lives on. Network (UNC) and unknown drives report "unknown".</summary>
 public static class DiskProbe
@@ -167,15 +226,16 @@ public static class DiskProbe
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool GetDiskFreeSpaceEx(string directory, out long available, out long total, out long free);
 
-    internal static bool NoReparseAncestors(string dir)
+    /// <summary>
+    /// The folder is not a link to somewhere else (true when it does not exist yet). Only the folder itself: the buffer deletes
+    /// nothing but its own files directly in it, and a moved AppData or Documents above it is a normal Windows setup.
+    /// </summary>
+    internal static bool IsNoLink(string dir)
     {
         try
         {
-            for (var folder = new DirectoryInfo(dir); folder != null; folder = folder.Parent)
-            {
-                if (folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) != 0) return false;
-            }
-            return true;
+            var folder = new DirectoryInfo(dir);
+            return !folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) == 0;
         }
         catch { return false; }
     }
@@ -186,7 +246,7 @@ public static class DiskProbe
         try
         {
             var directory = new DirectoryInfo(dir);
-            if (!NoReparseAncestors(dir)) return false;
+            if (!IsNoLink(dir)) return false;
             foreach (var file in directory.EnumerateFiles())
             {
                 if (!BufferFolderRules.IsOwnBufferFile(file.Name)) continue;

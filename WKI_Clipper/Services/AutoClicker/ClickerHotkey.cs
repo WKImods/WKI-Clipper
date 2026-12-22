@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization;
+using WKI_Clipper.Native;
 
 namespace WKI_Clipper.Services.AutoClicker;
 
@@ -165,9 +166,20 @@ public sealed class ClickerHotkey
         return string.Join("+", parts);
     }
 
-    /// <summary>Display name of one virtual key (or wheel pseudo key) for a US-layout-independent label; unknown codes show as "Taste 0xNN".</summary>
-    public static string KeyName(int vk)
+    /// <summary>
+    /// Display name of one virtual key (or wheel pseudo key); unknown codes show as "Taste 0xNN". Character keys are named after what the
+    /// current keyboard layout prints on them: the same code is "Ü" on a German keyboard and ";" on a US one.
+    /// </summary>
+    public static string KeyName(int vk) => KeyName(vk, k => User32.MapVirtualKeyW(k, User32.MAPVK_VK_TO_CHAR));
+
+    /// <param name="charOf">Virtual key to its unshifted character (MapVirtualKey MAPVK_VK_TO_CHAR); 0 = unknown, then the US name is used.</param>
+    internal static string KeyName(int vk, Func<uint, uint> charOf)
     {
+        if (IsCharacterKey(vk))
+        {
+            char c = (char)(charOf((uint)vk) & 0xFFFF);   // without the dead key bit: "^" and "´" are names too
+            if (!char.IsControl(c) && !char.IsWhiteSpace(c)) return char.ToUpperInvariant(c).ToString();
+        }
         switch (vk)
         {
             case ClickerVk.LButton: return L.T("Maus links", "Left mouse");
@@ -244,4 +256,7 @@ public sealed class ClickerHotkey
         if (vk is >= 0x70 and <= 0x87) return "F" + (vk - 0x6F);
         return L.T($"Taste 0x{vk:X2}", $"Key 0x{vk:X2}");
     }
+
+    /// <summary>The punctuation and umlaut keys (VK_OEM_1 .. VK_OEM_7, VK_OEM_102), whose label depends on the keyboard layout.</summary>
+    internal static bool IsCharacterKey(int vk) => vk is >= 0xBA and <= 0xC0 or >= 0xDB and <= 0xDE or 0xE2;
 }

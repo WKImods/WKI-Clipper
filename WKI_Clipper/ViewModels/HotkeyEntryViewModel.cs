@@ -1,5 +1,6 @@
 using System.Text;
 using WKI_Clipper.Models;
+using WKI_Clipper.Services.AutoClicker;
 
 namespace WKI_Clipper.ViewModels;
 
@@ -26,29 +27,23 @@ public static class HotkeyEntryViewModel
 
     private static string KeyName(uint vk) => vk switch
     {
-        >= 0x70 and <= 0x7B => "F" + (vk - 0x6F),     // F1..F12
-        >= 0x30 and <= 0x39 => ((char)vk).ToString(), // 0..9
-        >= 0x41 and <= 0x5A => ((char)vk).ToString(), // A..Z
-        0x20 => "Leertaste",
+        // Shorter here than in the AutoClicker tab.
         0x0D => "Enter",
         0x08 => "Backspace",
-        0x09 => "Tab",
-        0x21 => "Bild auf",
-        0x22 => "Bild ab",
-        0x23 => "Ende",
-        0x24 => "Pos1",
         0x25 => "←",
         0x26 => "↑",
         0x27 => "→",
         0x28 => "↓",
-        0x2D => "Einfg",
-        0x2E => "Entf",
-        >= 0x60 and <= 0x69 => "Num " + (vk - 0x60),  // like ClickerHotkey.KeyName
-        0x6A => "Num *",
-        0x6B => "Num +",
-        0x6D => "Num -",
-        0x6E => "Num ,",
-        0x6F => "Num /",
+        _ when HasSharedName(vk) => ClickerHotkey.KeyName((int)vk),
         _ => $"VK_0x{vk:X}"
     };
+
+    /// <summary>The keys that are named by the AutoClicker's list, so both tabs call them the same; rare ones keep showing their code.</summary>
+    private static bool HasSharedName(uint vk) => vk
+        is 0x09 or 0x13 or 0x91                      // Tab, Pause, scroll lock
+        or >= 0x20 and <= 0x24                       // space, page up/down, end, home
+        or >= 0x2C and <= 0x2E                       // print screen, insert, delete
+        or >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A
+        or >= 0x60 and <= 0x6B or >= 0x6D and <= 0x87 // numpad, F1..F24
+        || ClickerHotkey.IsCharacterKey((int)vk);
 }

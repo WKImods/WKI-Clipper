@@ -35,7 +35,9 @@ public enum StorageReason
     /// <summary>The codec cannot go through MPEG-TS (AV1).</summary>
     CodecUnsupported,
     /// <summary>Auto: the low-RAM guard had to shorten the RAM lookback recently, so cold starts use the disk for a while.</summary>
-    RecentLowMemory
+    RecentLowMemory,
+    /// <summary>Auto: RAM, because the buffer drive cannot hold the whole length and the RAM holds more of it.</summary>
+    DiskTooSmall
 }
 
 /// <param name="LookbackSeconds">The lookback this store holds (shorter than configured when <paramref name="Shortened"/>).</param>
@@ -57,9 +59,20 @@ public static class BufferStoragePlanner
     public const int MaxMemoryMB = 16384;
     public const int DefaultMemoryCapMB = 2048;
     public const double DefaultMemoryShare = 0.15;
-    /// <summary>Free RAM below max(1.5 GiB, 10 % of the machine) is the game's, not the buffer's.</summary>
+    /// <summary>
+    /// Free RAM below 10 % of the machine, at least 1.5 GiB and at most 3 GiB, is the game's, not the buffer's. The upper
+    /// bound: a share grows with the machine, what a game asks for next does not - on 48 GB the bare 10 % took a five-minute
+    /// lookback away while 4.7 GiB were still free.
+    /// </summary>
     public const long SafetyFloorMinBytes = 1536L << 20;
+    public const long SafetyFloorMaxBytes = 3L << 30;
     public const double SafetyFloorShare = 0.10;
+
+    /// <summary>
+    /// What must stay free above the floor once a shortened ring has grown and filled up again. A loading level moves the
+    /// free RAM by several hundred MB: without this distance a grown ring would be cut at the next load, over and over.
+    /// </summary>
+    public const long GrowReserveBytes = 1L << 30;
 
     /// <summary>
     /// Auto decides at app start, usually before the game runs, so the free RAM it sees is not what it will get. It only
@@ -83,7 +96,7 @@ public static class BufferStoragePlanner
     }
 
     public static long SafetyFloorBytes(long totalPhysicalBytes)
-        => Math.Max(SafetyFloorMinBytes, (long)(Math.Max(0, totalPhysicalBytes) * SafetyFloorShare));
+        => Math.Clamp((long)(Math.Max(0, totalPhysicalBytes) * SafetyFloorShare), SafetyFloorMinBytes, SafetyFloorMaxBytes);
 
     /// <summary>Bytes per second of the recording: video + audio tracks, with the container/CBR overhead of the disk plan.</summary>
     public static double BytesPerSecond(long videoBitsPerSecond, int audioTracks)
@@ -151,6 +164,17 @@ public static class BufferStoragePlanner
     }
 
     /// <summary>
+    /// Auto wanted the disk, but the drive holds only <paramref name="diskSeconds"/> of the lookback (0 = the buffer could not
+    /// start there): the RAM is taken when it holds more. The reasons for the disk - a long lookback, room for a game, a RAM cut
+    /// a few days ago - are all about getting the whole length, and that is what the disk cannot give here.
+    /// </summary>
+    /// <param name="memory">What <see cref="BufferStorageMode.Memory"/> would get right now.</param>
+    public static StorageDecision LongerOf(StorageDecision disk, int diskSeconds, StorageDecision memory)
+        => diskSeconds < disk.LookbackSeconds && memory.Kind == BufferStorageKind.Memory && memory.LookbackSeconds > diskSeconds
+            ? memory with { Reason = StorageReason.DiskTooSmall }
+            : disk;
+
+    /// <summary>
     /// Runtime low-RAM guard: with free RAM below the floor the ring gives back the difference (oldest footage first),
     /// never going below <paramref name="minimumBytes"/>. Null = nothing to do.
     /// </summary>
@@ -160,6 +184,30 @@ public static class BufferStoragePlanner
         if (ram.AvailableBytes >= floor) return null;
         long target = Math.Max(minimumBytes, Math.Min(budgetBytes, inUseBytes) - (floor - ram.AvailableBytes));
         return target < Math.Min(budgetBytes, inUseBytes) ? target : null;
+    }
+
+    /// <summary>
+    /// The way back from <see cref="ShrinkBudget"/>: the longest lookback up to <paramref name="ceilingSeconds"/> (what the
+    /// settings and the RAM limit allow) that the ring could fill now with the floor and <see cref="GrowReserveBytes"/> still
+    /// free. 0 = nothing to gain, the ring stays as it is. What it holds already (<paramref name="inUseBytes"/>) is not
+    /// counted twice. When to act on it is up to <see cref="GrowthWindow"/>.
+    /// </summary>
+    public static int GrowTo(int currentSeconds, long currentBudgetBytes, int ceilingSeconds, long maxBudgetBytes,
+        long inUseBytes, RamStatus ram, int segmentSeconds, long videoBitsPerSecond, int audioTracks)
+    {
+        // At the ceiling only a budget the guard trimmed can still be given back.
+        if (currentSeconds > ceilingSeconds || (currentSeconds == ceilingSeconds && currentBudgetBytes >= maxBudgetBytes)) return 0;
+        long spare = ram.AvailableBytes - SafetyFloorBytes(ram.TotalBytes) - GrowReserveBytes;
+        if (Fits(ceilingSeconds)) return ceilingSeconds;
+        for (int i = DurationText.Choices.Length - 1; i >= 0; i--)
+        {
+            int c = DurationText.Choices[i];
+            if (c < ceilingSeconds && c > currentSeconds && Fits(c)) return c;
+        }
+        return 0;
+
+        bool Fits(int seconds)
+            => EstimateRingBytes(seconds, segmentSeconds, videoBitsPerSecond, audioTracks) - Math.Max(0, inUseBytes) <= spare;
     }
 
     /// <summary>
@@ -205,6 +253,39 @@ public static class BufferStoragePlanner
                   $"Buffer storage: RAM, using {FormatApprox(bytes)}")
             : L.T($"Zwischenspeicher: Festplatte (versteckt), fest {FormatApprox(bytes)}, wird überschrieben",
                   $"Buffer storage: disk (hidden), fixed {FormatApprox(bytes)}, overwritten continuously");
+}
+
+/// <summary>
+/// When a shortened ring may grow: only after growing was possible for <see cref="QuietTime"/> without a break, and then
+/// only to the shortest length that was offered during that time. <see cref="Reset"/> after every change of the ring, so
+/// two changes are always that far apart.
+/// </summary>
+internal sealed class GrowthWindow
+{
+    /// <summary>
+    /// Long enough to outlast a loading screen, during which the free RAM (or disk space) jumps up and down; short enough
+    /// that the full lookback is back soon after the game ended.
+    /// </summary>
+    public static readonly TimeSpan QuietTime = TimeSpan.FromSeconds(60);
+
+    private DateTime? _since;
+    private int _seconds;
+
+    /// <param name="possibleSeconds">The length possible at this moment, 0 = no growth possible.</param>
+    /// <returns>The length to grow to now, 0 = wait.</returns>
+    public int Observe(DateTime nowUtc, int possibleSeconds)
+    {
+        if (possibleSeconds <= 0)
+        {
+            Reset();
+            return 0;
+        }
+        _seconds = _since is null ? possibleSeconds : Math.Min(_seconds, possibleSeconds);
+        _since ??= nowUtc;
+        return nowUtc - _since >= QuietTime ? _seconds : 0;
+    }
+
+    public void Reset() => _since = null;
 }
 
 /// <summary>GlobalMemoryStatusEx; null when it fails.</summary>

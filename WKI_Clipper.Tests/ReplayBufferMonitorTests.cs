@@ -666,12 +666,33 @@ public sealed class ReplayBufferMonitorTests
         var folder = Path.Combine(env.Root, "videos");
         var users = UserFolder(folder).Concat(UserFolder(Path.Combine(folder, "WKI_ReplayCache"))).ToList();
         env.Settings.Current.Output.BufferFolder = folder;
+        env.Settings.Current.ReplayBuffer.StorageMode = BufferStorageMode.Disk;   // Automatic would do without the folder
 
         await env.Buffer.ToggleAsync();
         await env.Buffer.StopAsync();
 
         Assert.Empty(env.Starts);
         Assert.Single(env.Errors);
+        AssertUntouched(users);
+    }
+
+    [Fact]
+    public async Task A_ram_buffer_starts_beside_such_a_folder_and_leaves_it_alone_too()
+    {
+        using var env = new BufferEnv(topology: TestDisplays.Topology(TestDisplays.Lg()));
+        var folder = Path.Combine(env.Root, "videos");
+        var users = UserFolder(folder).Concat(UserFolder(Path.Combine(folder, "WKI_ReplayCache"))).ToList();
+        env.Settings.Current.Output.BufferFolder = folder;
+
+        foreach (var mode in new[] { BufferStorageMode.Auto, BufferStorageMode.Memory })
+        {
+            env.Settings.Current.ReplayBuffer.StorageMode = mode;
+            await env.Buffer.ToggleAsync();
+            await env.Buffer.StopAsync();
+        }
+
+        Assert.Equal(2, env.Starts.Count);
+        Assert.Empty(env.Errors);
         AssertUntouched(users);
     }
 

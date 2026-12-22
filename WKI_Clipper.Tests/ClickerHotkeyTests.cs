@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using WKI_Clipper.Native;
 using WKI_Clipper.Services.AutoClicker;
 using Xunit;
 
@@ -160,9 +161,48 @@ public sealed class ClickerHotkeyTests
     [InlineData(0xAF, "Lauter")]
     [InlineData(0xB3, "Wiedergabe/Pause")]
     [InlineData(0x7C, "F13")]
-    [InlineData(0xE2, "<")]
     public void The_new_inputs_have_german_names(int vk, string expected)
         => Assert.Equal(expected, ClickerHotkey.KeyName(vk));
+
+    /// <summary>What Windows answers for the character keys of a German keyboard; the accents are dead keys (top bit).</summary>
+    private static uint GermanLayout(uint vk) => vk switch
+    {
+        0xBA => 'ü', 0xC0 => 'ö', 0xDE => 'ä', 0xDB => 'ß', 0xBB => '+', 0xBF => '#', 0xBC => ',', 0xBE => '.', 0xBD => '-', 0xE2 => '<',
+        0xDC => 0x80000000 | '^', 0xDD => 0x80000000 | '´',
+        _ => 0
+    };
+
+    [Theory]
+    [InlineData(0xBA, "Ü")]
+    [InlineData(0xC0, "Ö")]
+    [InlineData(0xDE, "Ä")]
+    [InlineData(0xDB, "ß")]
+    [InlineData(0xBB, "+")]
+    [InlineData(0xBF, "#")]
+    [InlineData(0xBC, ",")]
+    [InlineData(0xBE, ".")]
+    [InlineData(0xBD, "-")]
+    [InlineData(0xE2, "<")]
+    [InlineData(0xDC, "^")]
+    [InlineData(0xDD, "´")]
+    public void A_character_key_is_named_after_the_keyboard_layout(int vk, string expected)
+        => Assert.Equal(expected, ClickerHotkey.KeyName(vk, GermanLayout));
+
+    /// <summary>Only tells the two apart on a PC without a US keyboard layout; there it catches a name that ignores the layout.</summary>
+    [Fact]
+    public void The_layout_is_the_one_Windows_uses()
+    {
+        foreach (var vk in new[] { 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xE2 })
+            Assert.Equal(ClickerHotkey.KeyName(vk, k => User32.MapVirtualKeyW(k, User32.MAPVK_VK_TO_CHAR)), ClickerHotkey.KeyName(vk));
+    }
+
+    [Fact]
+    public void A_character_key_the_layout_does_not_know_keeps_its_US_name_and_other_keys_never_ask_the_layout()
+    {
+        Assert.Equal(";", ClickerHotkey.KeyName(0xBA, _ => 0));
+        Assert.Equal("Leertaste", ClickerHotkey.KeyName(0x20, _ => 'x'));
+        Assert.Equal("Z", ClickerHotkey.KeyName(0x5A, _ => 'x'));
+    }
 
     [Fact]
     public void SameCombo_and_Overlaps_handle_modifier_only_and_wheel_hotkeys()

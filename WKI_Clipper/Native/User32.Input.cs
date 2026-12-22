@@ -30,6 +30,9 @@ internal static partial class User32
     /// <summary>MapVirtualKey: virtual key to scan code; the high byte carries 0xE0/0xE1 for extended keys.</summary>
     public const uint MAPVK_VK_TO_VSC_EX = 4;
 
+    /// <summary>MapVirtualKey: virtual key to the character it types without Shift on the current layout; the top bit marks a dead key.</summary>
+    public const uint MAPVK_VK_TO_CHAR = 2;
+
     /// <summary>MapVirtualKey: scan code (0xE0 in the high byte for an extended key) to the sided virtual key.</summary>
     public const uint MAPVK_VSC_TO_VK_EX = 3;
 

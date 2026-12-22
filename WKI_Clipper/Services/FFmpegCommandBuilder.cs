@@ -308,6 +308,12 @@ public static class FFmpegCommandBuilder
     }
 
     /// <summary>
+    /// A silent stand-in for one audio pipe, in the pipes' own format (48 kHz stereo) and paced like them (-re). A buffer that
+    /// goes on without sound keeps its tracks this way: footage with another number of tracks never joins one clip.
+    /// </summary>
+    internal const string SilentAudioInput = "-re -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000";
+
+    /// <summary>
     /// The segment-muxer part of the buffer command, trailing space included (the output path follows). The optional
     /// <c>-segment_time_delta</c> lets a keyframe slightly before the boundary (half a frame) still cut the segment.
     /// </summary>
