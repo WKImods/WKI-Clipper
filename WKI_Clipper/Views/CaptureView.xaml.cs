@@ -233,7 +233,7 @@ public partial class CaptureView : UserControl
         // ---- Audio coupling ----
         var coupleBox = new CheckBox
         {
-            Content = L.T("Ton vom selben Ziel aufnehmen (empfohlen)", "Capture audio from the same target (recommended)"),
+            Content = GameAudioNotice.CoupleLabel + L.T(" (empfohlen)", " (recommended)"),
             IsChecked = host.Settings.Current.Capture.CoupleAudio,
             Foreground = (Brush)FindResource("TextBrush")
         };

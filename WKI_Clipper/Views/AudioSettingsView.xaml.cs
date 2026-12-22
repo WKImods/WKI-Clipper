@@ -32,6 +32,10 @@ public partial class AudioSettingsView : UserControl
     private System.Windows.Controls.ComboBox? _sysBox;
     private System.Windows.Controls.CheckBox? _micEnable;
     private System.Windows.Controls.CheckBox? _sysEnable;
+    // Both say the same: the Capture tab's coupling records the game's sound whatever is chosen here.
+    private TextBlock? _sysCoupleNote;
+    private TextBlock? _gameCoupleNote;
+    private AppHost? _settingsHost;
 
     public AudioSettingsView()
     {
@@ -63,8 +67,54 @@ public partial class AudioSettingsView : UserControl
             RowsContainer.Children.Add(BuildSoundCuesCard(host));
         }
 
+        // The coupling lives on the Capture tab, which can change while this view is open.
+        if (_settingsHost is null)
+        {
+            _settingsHost = host;
+            host.Settings.SettingsChanged += OnSettingsChanged;
+        }
+        ApplyCoupling(host);
         UpdateMeterVisibility();
     }
+
+    private void OnSettingsChanged(object? sender, Models.AppSettings settings)
+        => Dispatcher.BeginInvoke(new Action(() => { if (_settingsHost is { } host) ApplyCoupling(host); }));
+
+    private static GameAudioNotice CurrentNotice(AppHost host)
+    {
+        var s = host.Settings.Current;
+        return GameAudioNotice.For(s.Capture.CoupleAudio, s.Capture.Mode, s.Audio.RecordSystemSound);
+    }
+
+    private void ApplyCoupling(AppHost host)
+    {
+        var notice = CurrentNotice(host);
+        foreach (var note in new[] { _sysCoupleNote, _gameCoupleNote })
+        {
+            if (note is null) continue;
+            note.Text = notice.Note ?? "";
+            note.Visibility = notice.Note is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (_sysStatusDot is null) return;
+        if (notice.State == SystemSoundState.GameOnly)
+        {
+            _sysStatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xE0, 0xA8, 0x40));
+            _sysStatusDot.ToolTip = notice.Note;
+        }
+        else
+        {
+            UpdateStatusDot(_sysStatusDot, notice.State == SystemSoundState.On, true);
+            _sysStatusDot.ToolTip = null;
+        }
+    }
+
+    private TextBlock MakeCoupleNote() => new()
+    {
+        Foreground = new SolidColorBrush(Color.FromRgb(0xE0, 0xA8, 0x40)),
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 0, 0, 8),
+        Visibility = Visibility.Collapsed
+    };
 
     private void OnAudioTab(object sender, RoutedEventArgs e)
     {
@@ -358,6 +408,9 @@ public partial class AudioSettingsView : UserControl
             Foreground = (Brush)FindResource("TextBrush"),
             Margin = new Thickness(0, 0, 0, 6)
         });
+
+        _gameCoupleNote = MakeCoupleNote();
+        stack.Children.Add(_gameCoupleNote);
 
         // Radio: AllAudio vs GameOnly
         var radioAll = new System.Windows.Controls.RadioButton
@@ -659,6 +712,11 @@ public partial class AudioSettingsView : UserControl
     {
         StopMeter();
         FlushSoundSettings();
+        if (_settingsHost is not null)
+        {
+            _settingsHost.Settings.SettingsChanged -= OnSettingsChanged;
+            _settingsHost = null;
+        }
     }
 
     private void StartMeter()
@@ -694,17 +752,18 @@ public partial class AudioSettingsView : UserControl
             _sysDevice = ResolveDevice(_enumerator, DataFlow.Render, s);
 
         TryUpdate(_micDevice, _micMeter, _micMeterText, _micEnable?.IsChecked ?? false);
-        TryUpdate(_sysDevice, _sysMeter, _sysMeterText, _sysEnable?.IsChecked ?? false);
+        TryUpdate(_sysDevice, _sysMeter, _sysMeterText, _sysEnable?.IsChecked ?? false,
+            CurrentNotice(host).State == SystemSoundState.GameOnly ? L.T("nur Spielton", "game audio only") : null);
     }
 
     private static void TryUpdate(MMDevice? dev, System.Windows.Shapes.Rectangle? meter,
-                                  TextBlock? text, bool enabled)
+                                  TextBlock? text, bool enabled, string? disabledText = null)
     {
         if (meter is null) return;
         if (dev is null || !enabled)
         {
             meter.Width = 0;
-            if (text != null) text.Text = enabled ? L.T("kein Gerät", "no device") : L.T("aus", "off");
+            if (text != null) text.Text = enabled ? L.T("kein Gerät", "no device") : disabledText ?? L.T("aus", "off");
             return;
         }
         try
@@ -861,6 +920,8 @@ public partial class AudioSettingsView : UserControl
         header.Children.Add(_sysEnable);
 
         stack.Children.Add(header);
+        _sysCoupleNote = MakeCoupleNote();
+        stack.Children.Add(_sysCoupleNote);
 
         _sysBox = BuildDeviceComboBox(host.AudioDevices.ListRenderDevices().ToList(),
             host.Settings.Current.Audio.SystemDeviceId);
