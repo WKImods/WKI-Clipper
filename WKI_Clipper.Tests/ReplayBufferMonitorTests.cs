@@ -557,11 +557,6 @@ public sealed class ReplayBufferMonitorTests
         }
     }
 
-    /// <summary>
-    /// A buffer on temp folders and a test registry key, on a fake display topology (<see cref="Topo"/>, changeable; by
-    /// default without any monitor, so a start stops at "no monitor"). A start that finds a monitor never runs ffmpeg: its
-    /// plan is recorded in <see cref="Starts"/>.
-    /// </summary>
     // ---- a buffer folder that holds the user's own files ----
 
     /// <summary>Names a user could have; several look exactly like the buffer's own files.</summary>
@@ -680,6 +675,11 @@ public sealed class ReplayBufferMonitorTests
         AssertUntouched(users);
     }
 
+    /// <summary>
+    /// A buffer on temp folders and a test registry key, on a fake display topology (<see cref="Topo"/>, changeable; by
+    /// default without any monitor, so a start stops at "no monitor"). A start that finds a monitor never runs ffmpeg: its
+    /// plan is recorded in <see cref="Starts"/>.
+    /// </summary>
     private sealed class BufferEnv : IDisposable
     {
         private readonly string _dir = Path.Combine(Path.GetTempPath(), "wki_bufmon_" + Guid.NewGuid().ToString("N"));
