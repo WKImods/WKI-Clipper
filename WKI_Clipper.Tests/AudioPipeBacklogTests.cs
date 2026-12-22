@@ -57,6 +57,30 @@ public sealed class AudioPipeBacklogTests(ITestOutputHelper output)
         AssertComplete("microphone", heard, channel: 1);
     }
 
+    [Fact]
+    public async Task After_a_stall_longer_than_the_buffer_the_sound_is_back_in_its_place()
+    {
+        var clock = Stopwatch.StartNew();
+        using var pipe = Start(null, new NumberedCapture(clock, channel: 0));
+        using var reader = AudioPipeTestReader.Connect(pipe);
+        var heard = await Task.Factory.StartNew(() =>
+        {
+            var samples = new List<short>();
+            var chunk = new byte[10 * 192];
+            while (samples.Count < 96 * 1000) Read(reader, chunk, samples);
+            Thread.Sleep(7000);   // the buffer holds 5 s, the rest is lost
+            while (samples.Count < 96 * 11_000) Read(reader, chunk, samples);
+            return samples.ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        int Offset(int ms) => heard[ms * 96] - ms;
+        int before = Offset(900);
+        var after = Enumerable.Range(9500, 1400).Where(ms => heard[ms * 96] != 0).Select(Offset).ToArray();
+        output.WriteLine($"offset before {before} ms, after {after.DefaultIfEmpty().Min()} to {after.DefaultIfEmpty().Max()} ms, {after.Length} of 1400 ms sound");
+        Assert.True(after.Length > 1200, $"only {after.Length} of 1400 ms have sound after the stall");
+        Assert.All(after, offset => Assert.InRange(offset - before, -500, 500));
+    }
+
     /// <summary>At most a tenth missing or silent; cutting a backlog that is owed loses a third and more.</summary>
     private void AssertComplete(string source, short[] heard, int channel)
     {
@@ -84,18 +108,23 @@ public sealed class AudioPipeBacklogTests(ITestOutputHelper output)
         return (span - numbers.Count, silentFrames / 48, span);
     }
 
-    private static async Task<short[]> RunAsync(Stopwatch clock, NumberedCapture? mic, params NumberedCapture[] system)
+    private static AudioPipeService Start(NumberedCapture? mic, params NumberedCapture[] system)
     {
         var settings = new AppSettings();
         settings.Audio.RecordMicrophone = mic is not null;
         settings.Audio.MicVolume = settings.Audio.SystemVolume = 1;
         var next = new Queue<NumberedCapture>(system);
-        using var pipe = new AudioPipeService(settings, system.Length > 0 ? SystemAudioMode.AllAudio : SystemAudioMode.None)
+        var pipe = new AudioPipeService(settings, system.Length > 0 ? SystemAudioMode.AllAudio : SystemAudioMode.None)
         {
             CaptureFactory = microphone => microphone ? mic! : next.Dequeue()
         };
         Assert.True(pipe.Start(), pipe.LastError);
+        return pipe;
+    }
 
+    private static async Task<short[]> RunAsync(Stopwatch clock, NumberedCapture? mic, params NumberedCapture[] system)
+    {
+        using var pipe = Start(mic, system);
         using var reader = AudioPipeTestReader.Connect(pipe);
         return await Task.Factory.StartNew(() =>
         {

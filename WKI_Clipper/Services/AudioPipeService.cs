@@ -25,6 +25,7 @@ public sealed class AudioPipeService : IDisposable
 {
     public const int TargetSampleRate = 48000;
     public const int TargetChannels = 2;
+    private const int SourceBufferSeconds = 5;
 
     public string FFmpegInputArgs =>
         $"-f s16le -ar {TargetSampleRate} -ac {TargetChannels} -i \"\\\\.\\pipe\\{_pipeName}\"";
@@ -176,12 +177,7 @@ public sealed class AudioPipeService : IDisposable
                     _micCapture = new WasapiCapture(micDev, useEventSync: true, audioBufferMillisecondsLength: 20);
                     micName = micDev.FriendlyName;
                 }
-                _micBuf = new BufferedWaveProvider(_micCapture.WaveFormat)
-                {
-                    BufferLength = 1 << 21,
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = false
-                };
+                _micBuf = CreateSourceBuffer(_micCapture.WaveFormat);
                 _micCapture.DataAvailable += (_, e) =>
                 {
                     if (e.BytesRecorded > 0)
@@ -497,12 +493,7 @@ public sealed class AudioPipeService : IDisposable
                 Logger.Info($"AudioPipe: system loopback on {sysDev.FriendlyName} | {cap.WaveFormat} | vol={_sysVolume:F2}");
             }
 
-            var buf = new BufferedWaveProvider(cap.WaveFormat)
-            {
-                BufferLength = 1 << 21,
-                DiscardOnBufferOverflow = true,
-                ReadFully = false
-            };
+            var buf = CreateSourceBuffer(cap.WaveFormat);
             cap.DataAvailable += (_, e) =>
             {
                 if (e.BytesRecorded > 0)
@@ -608,6 +599,17 @@ public sealed class AudioPipeService : IDisposable
         }
         SourceFailed?.Invoke(LastError);
     }
+
+    /// <summary>
+    /// Keeps the sound of a source while ffmpeg takes none. A stall longer than the buffer loses the sound on top of it; silence
+    /// takes its place in the stream and what follows is back in time.
+    /// </summary>
+    internal static BufferedWaveProvider CreateSourceBuffer(WaveFormat format) => new(format)
+    {
+        BufferLength = SourceBufferSeconds * format.SampleRate * format.BlockAlign,   // whole frames: a cut one moves the channels
+        DiscardOnBufferOverflow = true,
+        ReadFully = false
+    };
 
     internal static ISampleProvider ToTargetFormat(BufferedWaveProvider source)
     {
