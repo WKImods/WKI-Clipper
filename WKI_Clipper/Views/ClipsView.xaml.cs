@@ -71,6 +71,8 @@ public partial class ClipsView : UserControl
     private void OnReplaySaved(object? sender, ReplaySavedInfo info) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
     private void OnRecordingStopped(object? sender, RecordingResult result) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
     private void OnScreenshotSaved(object? sender, string path) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnGifSaved(object? sender, string path) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
+    private void OnRecordingContinued(object? sender, RecordingPart part) => Dispatcher.BeginInvoke(new Action(OnFilesChanged));
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -122,13 +124,17 @@ public partial class ClipsView : UserControl
         // A row's "Löschen" took its file away.
         host.GalleryDelete.Removed -= OnFileRemoved;
         host.GalleryDelete.Removed += OnFileRemoved;
-        // A new clip, recording or screenshot.
+        // A new clip, GIF, recording (or a finished part of one) or screenshot.
         host.ReplayBuffer.ReplaySaved -= OnReplaySaved;
         host.ReplayBuffer.ReplaySaved += OnReplaySaved;
         host.ManualRecording.RecordingStopped -= OnRecordingStopped;
         host.ManualRecording.RecordingStopped += OnRecordingStopped;
         host.Screenshots.ScreenshotSaved -= OnScreenshotSaved;
         host.Screenshots.ScreenshotSaved += OnScreenshotSaved;
+        host.ReplayBuffer.GifSaved -= OnGifSaved;
+        host.ReplayBuffer.GifSaved += OnGifSaved;
+        host.ManualRecording.RecordingContinued -= OnRecordingContinued;
+        host.ManualRecording.RecordingContinued += OnRecordingContinued;
         Unloaded -= OnUnloaded;
         Unloaded += OnUnloaded;
 
@@ -146,6 +152,8 @@ public partial class ClipsView : UserControl
             host.ReplayBuffer.ReplaySaved -= OnReplaySaved;
             host.ManualRecording.RecordingStopped -= OnRecordingStopped;
             host.Screenshots.ScreenshotSaved -= OnScreenshotSaved;
+            host.ReplayBuffer.GifSaved -= OnGifSaved;
+            host.ManualRecording.RecordingContinued -= OnRecordingContinued;
         }
     }
 
