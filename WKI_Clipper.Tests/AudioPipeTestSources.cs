@@ -8,7 +8,7 @@ using WKI_Clipper.Services;
 namespace WKI_Clipper.Tests;
 
 /// <summary>48 kHz stereo; one channel carries the running millisecond as its sample value, delivered in 10 ms packets.</summary>
-internal sealed class NumberedCapture(Stopwatch clock, int channel, bool idle = false) : IWaveIn
+internal sealed class NumberedCapture(Stopwatch clock, int channel, bool idle = false, bool fails = false) : IWaveIn
 {
     private volatile bool _running;
 
@@ -18,6 +18,7 @@ internal sealed class NumberedCapture(Stopwatch clock, int channel, bool idle = 
 
     public void StartRecording()
     {
+        if (fails) throw new InvalidOperationException("the device is busy");
         _running = true;
         if (idle) return;
         int next = (int)clock.ElapsedMilliseconds / 10;

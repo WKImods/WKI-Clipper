@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
@@ -272,10 +273,16 @@ public sealed class AudioPipeService : IDisposable
                     if (clockJumps.Check() is { } jump && _reportsClockJumps)
                         Logger.Info($"The system clock was set {(jump > TimeSpan.Zero ? "forward" : "back")} by {Math.Abs(jump.TotalMilliseconds):F0} ms - the audio keeps its own time");
                     BufferedWaveProvider? sb, mb;
-                    lock (_srcLock) { sb = _sysBuf; mb = _micBuf; }
+                    long restFrames;
+                    lock (_srcLock)
+                    {
+                        sb = _sysBuf;
+                        mb = _micBuf;
+                        restFrames = (_sysProvider as SwappedSourceProvider)?.RestFrames ?? 0;
+                    }
                     long owedFrames = AudioPacing.DeficitFrames(
                         Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
-                    TrimIfStale(sb, "sys", owedFrames);
+                    TrimIfStale(sb, "sys", owedFrames - restFrames);   // the rest of a swapped source pays its part of the debt
                     TrimIfStale(mb, "mic", owedFrames);
                 }
 
@@ -557,7 +564,10 @@ public sealed class AudioPipeService : IDisposable
         {
             _sysCapture = c.capture;
             _sysBuf = c.buf;
-            _sysProvider = BuildSysProviderFor(c.buf);
+            var provider = BuildSysProviderFor(c.buf);
+            _sysProvider = oldProvider is null || oldBuffer is null
+                ? provider
+                : new SwappedSourceProvider((oldProvider, oldBuffer), provider);
             SystemActive = true;
             try { c.capture.StartRecording(); }
             catch (Exception ex)
@@ -669,5 +679,46 @@ public sealed class AudioPipeService : IDisposable
     {
         Stop();
         _cts?.Dispose();
+    }
+}
+
+/// <summary>
+/// The system source after a swap. What the previous source had delivered and the stream has not taken yet comes first, then the new
+/// source - within the same read, because the microphone reads in step with it and a short tick would leave a gap.
+/// </summary>
+internal sealed class SwappedSourceProvider : ISampleProvider
+{
+    private readonly ISampleProvider _current;
+    // Replaced, never changed: the next swap reads it while the writer drains it. Shrinks with every rest that is through, so
+    // neither the buffers nor a chain of swaps stay alive.
+    private volatile (ISampleProvider Provider, BufferedWaveProvider Buffer)[] _rests;
+
+    public SwappedSourceProvider((ISampleProvider Provider, BufferedWaveProvider Buffer) previous, ISampleProvider current)
+    {
+        _current = current;
+        var rests = previous.Provider is SwappedSourceProvider swapped
+            ? swapped._rests.Append((swapped._current, previous.Buffer))
+            : [previous];
+        _rests = rests.Where(rest => rest.Buffer.BufferedBytes > 0).ToArray();
+    }
+
+    public WaveFormat WaveFormat => _current.WaveFormat;
+
+    public int RestCount => _rests.Length;
+
+    /// <summary>What is left of the previous sources, in frames of the stream.</summary>
+    public long RestFrames => _rests.Sum(rest => (long)rest.Buffer.BufferedBytes / rest.Buffer.WaveFormat.BlockAlign
+        * AudioPipeService.TargetSampleRate / rest.Buffer.WaveFormat.SampleRate);
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        int read = 0;
+        while (read < count && _rests.Length > 0)
+        {
+            int got = _rests[0].Provider.Read(buffer, offset + read, count - read);
+            if (got == 0) _rests = _rests[1..];
+            read += got;
+        }
+        return read < count ? read + _current.Read(buffer, offset + read, count - read) : read;
     }
 }
