@@ -96,6 +96,8 @@ public sealed class ReplayBufferService : IDisposable
     // Watchdog only: starts in a row that never delivered a picture, and whether the sleeping monitor was announced.
     private int _noPictureStreak;
     private bool _sleepAnnounced;
+    // Watchdog only: whether the running ffmpeg keeps up with the set frame rate; null when that cannot be told.
+    private FrameRateWatch? _rateWatch;
     // The ring the RUNNING ffmpeg was started with. Settings change instantly but segment_wrap is
     // fixed until the debounced restart, so picks and prune must be sized from this, not from
     // the settings alone. A reference (RingPlan is a class) so another thread never sees a torn plan.
@@ -864,6 +866,7 @@ public sealed class ReplayBufferService : IDisposable
             _genStartedUtc = DateTime.UtcNow;
             if (_generations.TryGetValue(ownGeneration, out var started))
                 _generations[ownGeneration] = started with { StartedUtc = _genStartedUtc };
+            _rateWatch = FrameRateWatch.For(capturePath, settings.Video.Framerate, _genStartedUtc);
             BufferStateChanged?.Invoke(this, true);
             StartWatchdog();
         }
@@ -2857,6 +2860,46 @@ public sealed class ReplayBufferService : IDisposable
         _memory?.SetAgeLimit(TimeSpan.FromSeconds(SegmentRetention.AgeWindowSeconds(ring, ring)));
     }
 
+    /// <summary>
+    /// A run that records far fewer pictures than set looks healthy everywhere else: say it once, with what helps, and leave
+    /// the number in the log. No restart - it would only cost footage and the next run would be as slow.
+    /// </summary>
+    internal void CheckFrameRate()
+    {
+        if (_rateWatch is not { } watch || _epoch is not { } epoch) return;
+        try
+        {
+            if (!watch.ShouldReport(NewestPictures(epoch, FrameRateWatch.SegmentsInARow), out double fps)) return;
+            string measured = fps.ToString("0", CultureInfo.InvariantCulture);
+            Logger.Warn($"ReplayBuffer: only {fps.ToString("0.0", CultureInfo.InvariantCulture)} of {watch.Fps} pictures per second " +
+                        $"in the last {FrameRateWatch.SegmentsInARow} segments of generation {epoch.Generation} ({epoch.Identity.Stream})");
+            BufferInfo?.Invoke(this, L.T(
+                $"Die Aufnahme schafft nur {measured} von {watch.Fps} Bildern pro Sekunde. Unter Video Auflösung, Qualität oder Framerate senken.",
+                $"The recording only manages {measured} of {watch.Fps} pictures per second. Lower the resolution, quality or frame rate under Video."));
+        }
+        catch (Exception ex) { Logger.Warn("Replay buffer: counting the recorded pictures failed: " + ex.Message); }
+    }
+
+    /// <summary>The newest <paramref name="count"/> completed segments of the run in <paramref name="epoch"/>, oldest first.</summary>
+    private static List<SegmentPictures> NewestPictures(BufferEpoch epoch, int count)
+    {
+        if (epoch.Memory is { } mem)
+            return mem.Snapshot().Where(s => s.Generation == epoch.Generation).TakeLast(count)
+                      .Select(s => new SegmentPictures(s.EndUtc, s.Duration, s.Pictures)).ToList();
+
+        var files = new DirectoryInfo(epoch.BufferDir).EnumerateFiles("seg_*.mp4")
+            .Where(f => SegmentName.TryParseGeneration(f.Name, out int g) && g == epoch.Generation)
+            .OrderBy(f => f.LastWriteTimeUtc)
+            .ToList();
+        var pictures = new List<SegmentPictures>();
+        // The newest file is the open one: it has no index yet.
+        foreach (var f in files.SkipLast(1).TakeLast(count))
+            if (Mp4Index.TryRead(f.FullName) is { } index)
+                pictures.Add(new SegmentPictures(f.LastWriteTimeUtc,
+                    TimeSpan.FromSeconds(index.VideoEndSeconds - index.FileSeconds[0]), index.FrameCount));
+        return pictures;
+    }
+
     private void StartWatchdog()
     {
         // A run that died on its own (no StopCore since) left its watchdog running - an automatic restart must not stack them.
@@ -2904,6 +2947,7 @@ public sealed class ReplayBufferService : IDisposable
                         _sleepAnnounced = false;
                     }
 
+                    CheckFrameRate();
                     PruneOldSegments();
                     // Something of the user's appeared in our hidden folder: it becomes visible again.
                     if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));

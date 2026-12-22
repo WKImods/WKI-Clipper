@@ -85,6 +85,8 @@ internal sealed class MemorySegment
     /// <summary>When the segment was closed (wall clock) - the equivalent of a segment file's last write time.</summary>
     public DateTime EndUtc { get; internal set; }
     public long Bytes { get; internal set; }
+    /// <summary>How many pictures the segment holds.</summary>
+    public int Pictures { get; internal set; }
     /// <summary>The latest PAT+PMT packets at the segment start (prepended when the segment does not carry its own).</summary>
     public byte[] Psi { get; }
     public bool StartsWithPat { get; }
@@ -396,6 +398,11 @@ internal sealed class MemoryGenerationWriter : ITsSegmentSink
         DiscardOpen();
         _open = new MemorySegment(Generation, _store.NextSequence(), startPts, psi, startsWithPat);
         _dropping = false;
+    }
+
+    public void PictureStarted()
+    {
+        if (_open is { } s) s.Pictures++;
     }
 
     public void Append(ReadOnlySpan<byte> bytes)

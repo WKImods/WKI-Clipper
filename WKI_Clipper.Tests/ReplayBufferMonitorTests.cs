@@ -582,6 +582,61 @@ public sealed class ReplayBufferMonitorTests
         }
     }
 
+    // ---- a run that records far fewer pictures than set ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_run_that_does_not_keep_up_is_told_once_with_what_helps(bool ram)
+    {
+        using var env = new BufferEnv(topology: TestDisplays.Topology(TestDisplays.Lg()));
+        var infos = new List<string>();
+        env.Buffer.BufferInfo += (_, m) => infos.Add(m);
+        var start = DateTime.UtcNow.AddMinutes(-2);
+        var now = start.AddSeconds(60);
+        using var store = new MemorySegmentStore(64L << 20, clock: () => now);
+        var id = new SegmentIdentity("mon:x:1x1", "h264_amf|60|Native|0|dda|EncoderDefault");
+        PrivateField("_epoch").SetValue(env.Buffer, new BufferEpoch(RingPlan.Create(300, 5), id, 3, env.Root, ram ? store : null));
+        PrivateField("_rateWatch").SetValue(env.Buffer, new FrameRateWatch(60, start));
+
+        // Generation 2 ran before and was fine; generation 3 gets 25 of 60 pictures per second. The disk ring's newest file is
+        // the open one: whatever it holds does not count.
+        void Segment(int generation, int index, int pictures)
+        {
+            now = now.AddSeconds(5);
+            if (ram)
+            {
+                var writer = store.OpenWriter(generation);
+                writer.SegmentStarted(0, Array.Empty<byte>(), true);
+                for (int i = 0; i < pictures; i++) writer.PictureStarted();
+                writer.Append(new byte[1880]);
+                writer.SegmentEnded(5 * 90_000);
+                return;
+            }
+            var mp4 = new Mp4Builder { MovieDuration = 5000 };
+            mp4.Tracks.Add(Mp4Builder.Video(pictures, delta: (uint)(5 * 15360 / pictures)));
+            var path = Path.Combine(env.Root, $"seg_{generation}_{index:00}.mp4");
+            File.WriteAllBytes(path, mp4.Build());
+            File.SetLastWriteTimeUtc(path, now);
+        }
+        for (int i = 0; i < 3; i++) Segment(2, i, 300);
+        for (int i = 0; i < 2; i++) Segment(3, i, 125);
+        if (!ram) Segment(3, 2, 300);
+        env.Buffer.CheckFrameRate();
+        Assert.Empty(infos);   // two are not three, and the run before does not count
+
+        Segment(3, 2, 125);
+        if (!ram) Segment(3, 3, 300);
+        env.Buffer.CheckFrameRate();
+        env.Buffer.CheckFrameRate();
+
+        var hint = Assert.Single(infos);
+        Assert.Contains("25 von 60", hint);
+        Assert.Contains("Framerate", hint);
+        Assert.Empty(env.Errors);
+        Assert.Empty(env.Starts);   // no restart
+    }
+
     // ---- a buffer folder that holds the user's own files ----
 
     /// <summary>Names a user could have; several look exactly like the buffer's own files.</summary>

@@ -155,6 +155,8 @@ internal interface ITsSegmentSink
 {
     /// <summary>A segment begins at a video key frame. <paramref name="psi"/> = the latest PAT+PMT packets (copy).</summary>
     void SegmentStarted(long startPts, byte[] psi, bool startsWithPat);
+    /// <summary>A picture of the open segment begins (the key frame that opened it included).</summary>
+    void PictureStarted() { }
     /// <summary>Bytes of the open segment (whole TS packets).</summary>
     void Append(ReadOnlySpan<byte> bytes);
     /// <summary>The open segment is complete; <paramref name="endPts"/> = the PTS of the key frame that starts the next one.</summary>
@@ -353,8 +355,9 @@ internal sealed class MpegTsSegmenter
             if (MpegTs.RandomAccess(p) && MpegTs.IsSplittableVideo(VideoStreamType))
             {
                 keyPts = pts;
-                return PacketAction.KeyFrame;
+                return PacketAction.KeyFrame;   // counted once it is clear which segment it belongs to
             }
+            if (_started) _sink.PictureStarted();
         }
         return PacketAction.Append;
     }
@@ -376,13 +379,13 @@ internal sealed class MpegTsSegmenter
         if (!_started)
         {
             Begin(pts);
-            return;
         }
-        if (pts - _segmentStart >= _cutTicks)
+        else if (pts - _segmentStart >= _cutTicks)
         {
             _sink.SegmentEnded(pts);
             Begin(pts);
         }
+        _sink.PictureStarted();
     }
 
     private void Begin(long pts)
