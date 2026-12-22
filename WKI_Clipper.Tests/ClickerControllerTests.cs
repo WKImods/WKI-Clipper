@@ -944,6 +944,42 @@ public sealed class ClickerControllerTests
         Assert.Empty(rig.Launcher.Releases);
     }
 
+    private static StateMessage RunningState()
+        => new(Running: true, Armed: true, Locked: false, null, Clicks: 1, Cps: 1, ElapsedMs: 100, BlockedByElevated: null);
+
+    [Fact]
+    public async Task A_helper_that_dies_during_a_run_gets_its_key_released_once()
+    {
+        using var rig = new Rig();
+        rig.Settings.InputType = ClickerInput.Keyboard;
+        rig.Settings.KeyboardVk = 0x57;
+        var host = await rig.StartReady();
+        await host.Say(RunningState());
+        await rig.WaitState(s => s.Phase == ClickerPhase.Running);
+
+        host.Exit();                                        // task manager, virus scanner, native crash: the key stays down
+        await rig.Launcher.WaitForLaunch(2);                // the release goes out before the new helper starts
+
+        Assert.False(host.Killed);
+        Assert.Equal(new[] { new ClickerRelease(null, 0x57, true) }, rig.Launcher.Releases);
+    }
+
+    [Fact]
+    public async Task A_helper_that_dies_after_its_run_needs_no_release()
+    {
+        using var rig = new Rig();
+        var host = await rig.StartReady();
+        await host.Say(RunningState());
+        await rig.WaitState(s => s.Phase == ClickerPhase.Running);
+        await host.Say(FakeHostSession.Idle());
+        await rig.WaitState(s => s.Phase == ClickerPhase.Ready);
+
+        host.Exit();
+        await rig.Launcher.WaitForLaunch(2);
+
+        Assert.Empty(rig.Launcher.Releases);
+    }
+
     [Fact]
     public async Task A_helper_Windows_ends_at_shutdown_is_no_crash_and_is_not_started_again()
     {

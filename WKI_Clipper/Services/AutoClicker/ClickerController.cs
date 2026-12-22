@@ -804,12 +804,13 @@ public sealed class ClickerController : IClickerLock, IDisposable
     /// <summary>The session's read loop ended (pipe closed, error, cancel): clean up and, when nobody asked for it, restart once.</summary>
     private void OnSessionEnded(Session s)
     {
-        bool current;
+        bool current, wasRunning = false;
         lock (_gate)
         {
             current = ReferenceEquals(_session, s);
             if (current)
             {
+                wasRunning = _hostState is { Running: true };
                 _session = null;
                 _hostState = null;
                 _lastPushed = null;
@@ -822,6 +823,9 @@ public sealed class ClickerController : IClickerLock, IDisposable
         try { s.Cts.Cancel(); } catch (ObjectDisposedException) { }
         // One that never got through the handshake is ended at once; one that closed the pipe but still runs gets a moment to leave.
         if (!s.Host.HasExited && (!s.Ready || forced || !s.Host.WaitForExit(500))) KillHost(s);
+        bool windowsEnds = current && !s.Deliberate && _isWindowsShuttingDown();
+        // Ended by someone else in the middle of a run: a key it held is still down for Windows. Before a new helper can press it again.
+        if (wasRunning && !s.Deliberate && !windowsEnds) ReleaseHeld(s);
         try { s.Pipe?.Dispose(); } catch { }
         try { s.Host.Dispose(); } catch { }
         s.Cts.Dispose();
@@ -830,14 +834,12 @@ public sealed class ClickerController : IClickerLock, IDisposable
         {
             lock (_gate)
             {
-                bool unexpected = !_disposed && !s.Deliberate && MousePatternRules.HostWanted(_settings());
-                bool windowsEnds = unexpected && _isWindowsShuttingDown();
                 if (windowsEnds)
                 {
                     // Not a crash, and no process can start any more. The clipper is about to be closed as well.
                     Logger.Info("AutoClicker: the helper ended because Windows is shutting down.");
                 }
-                else if (unexpected)
+                else if (!_disposed && !s.Deliberate && MousePatternRules.HostWanted(_settings()))
                 {
                     var fault = s.Ready ? ClickerFault.Crashed : ClickerFault.HandshakeFailed;
                     if (_restartsLeft > 0)
@@ -866,6 +868,11 @@ public sealed class ClickerController : IClickerLock, IDisposable
     private void KillHost(Session s)
     {
         s.Host.Kill();
+        ReleaseHeld(s);
+    }
+
+    private void ReleaseHeld(Session s)
+    {
         if (!s.Ready || Interlocked.Exchange(ref s.ReleaseLaunched, 1) == 1) return;
         try { _launcher.LaunchRelease(ClickerRelease.For(_settings())); }
         catch (Exception ex) { Logger.Warn("AutoClicker: the release process could not be started: " + ex.Message); }
