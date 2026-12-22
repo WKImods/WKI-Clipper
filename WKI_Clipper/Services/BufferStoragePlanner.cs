@@ -35,7 +35,9 @@ public enum StorageReason
     /// <summary>The codec cannot go through MPEG-TS (AV1).</summary>
     CodecUnsupported,
     /// <summary>Auto: the low-RAM guard had to shorten the RAM lookback recently, so cold starts use the disk for a while.</summary>
-    RecentLowMemory
+    RecentLowMemory,
+    /// <summary>Auto: RAM, because the buffer drive cannot hold the whole length and the RAM holds more of it.</summary>
+    DiskTooSmall
 }
 
 /// <param name="LookbackSeconds">The lookback this store holds (shorter than configured when <paramref name="Shortened"/>).</param>
@@ -160,6 +162,17 @@ public static class BufferStoragePlanner
 
         StorageDecision Disk(StorageReason reason) => new(BufferStorageKind.Disk, reason, estimate, 0, lookback, false);
     }
+
+    /// <summary>
+    /// Auto wanted the disk, but the drive holds only <paramref name="diskSeconds"/> of the lookback (0 = the buffer could not
+    /// start there): the RAM is taken when it holds more. The reasons for the disk - a long lookback, room for a game, a RAM cut
+    /// a few days ago - are all about getting the whole length, and that is what the disk cannot give here.
+    /// </summary>
+    /// <param name="memory">What <see cref="BufferStorageMode.Memory"/> would get right now.</param>
+    public static StorageDecision LongerOf(StorageDecision disk, int diskSeconds, StorageDecision memory)
+        => diskSeconds < disk.LookbackSeconds && memory.Kind == BufferStorageKind.Memory && memory.LookbackSeconds > diskSeconds
+            ? memory with { Reason = StorageReason.DiskTooSmall }
+            : disk;
 
     /// <summary>
     /// Runtime low-RAM guard: with free RAM below the floor the ring gives back the difference (oldest footage first),

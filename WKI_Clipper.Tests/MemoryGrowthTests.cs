@@ -305,6 +305,20 @@ public sealed class MemoryGrowthServiceTests : IDisposable
     }
 
     [Fact]
+    public void A_full_recovery_clears_the_reminder_that_sends_automatic_to_the_disk()
+    {
+        var record = new BufferFolderRecord(_root);
+        Run(300, 20);
+        Run(15, 2.5);
+        Assert.NotNull(record.ReadLowMemory());
+        Run(45, 20);
+        Assert.NotNull(record.ReadLowMemory());   // not yet: the app may be closed while the RAM is still short
+        Run(30, 20);
+        Assert.Equal(300, _buffer.EffectiveDurationSeconds);
+        Assert.Null(record.ReadLowMemory());
+    }
+
+    [Fact]
     public void A_shorter_length_chosen_meanwhile_is_the_new_goal()
     {
         Run(300, 20);

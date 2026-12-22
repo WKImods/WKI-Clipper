@@ -1234,12 +1234,30 @@ public sealed class ReplayBufferService : IDisposable
     /// </summary>
     public StorageDecision PlanStorage(int durationSeconds)
     {
+        var (ram, budget, recentLowMemory) = StorageInputs(coldStart: _memory is null);
+        return ChooseStorage(durationSeconds, budget, ram, recentLowMemory, out _);
+    }
+
+    /// <summary>
+    /// <see cref="BufferStoragePlanner.Decide"/> with the current settings; when Automatic lands on a drive that cannot hold
+    /// the whole length, the storage that holds more (<see cref="BufferStoragePlanner.LongerOf"/>).
+    /// </summary>
+    /// <param name="drive">The buffer drive when it was looked at, otherwise empty.</param>
+    private StorageDecision ChooseStorage(int lookback, long budget, RamStatus? ram, bool recentLowMemory, out string drive)
+    {
         var s = _settings.Current;
         var rb = s.ReplayBuffer;
-        var (ram, budget, recentLowMemory) = StorageInputs(coldStart: _memory is null);
-        return BufferStoragePlanner.Decide(rb.StorageMode, MpegTs.SupportsCodec(s.Video.Codec), durationSeconds,
-            Math.Max(1, rb.SegmentDurationSeconds), FFmpegCommandBuilder.MaxEffectiveBitrate(s), ExpectedAudioTracks(s),
-            budget, ram, recentLowMemory);
+        drive = "";
+        var d = Decide(rb.StorageMode);
+        if (rb.StorageMode != BufferStorageMode.Auto || d.Kind != BufferStorageKind.Disk
+            || d.Reason == StorageReason.CodecUnsupported) return d;
+        var forecast = Forecast(lookback);
+        drive = forecast.Drive;
+        return BufferStoragePlanner.LongerOf(d, forecast.Known ? forecast.Decision.EffectiveSeconds : 0, Decide(BufferStorageMode.Memory));
+
+        StorageDecision Decide(BufferStorageMode mode)
+            => BufferStoragePlanner.Decide(mode, MpegTs.SupportsCodec(s.Video.Codec), lookback, Math.Max(1, rb.SegmentDurationSeconds),
+                FFmpegCommandBuilder.MaxEffectiveBitrate(s), ExpectedAudioTracks(s), budget, ram, recentLowMemory);
     }
 
     /// <summary>
@@ -1303,8 +1321,7 @@ public sealed class ReplayBufferService : IDisposable
         }
 
         var (ram, budget, recentLowMemory) = StorageInputs(coldStart);
-        bool codecOk = MpegTs.SupportsCodec(s.Video.Codec);
-        var d = BufferStoragePlanner.Decide(rb.StorageMode, codecOk, lookback, seg, video, tracks, budget, ram, recentLowMemory);
+        var d = ChooseStorage(lookback, budget, ram, recentLowMemory, out string fullDrive);
 
         if (d.Reason == StorageReason.CodecUnsupported && rb.StorageMode != BufferStorageMode.Disk && !_codecFallbackLogged)
         {
@@ -1331,14 +1348,25 @@ public sealed class ReplayBufferService : IDisposable
             else _memory.SetBudget(d.BudgetBytes);
             _memoryCapSeconds = d.Shortened ? d.LookbackSeconds : 0;
             _memoryLimited = d.Shortened;
-            // Only a RAM ring that is short of free RAM says LowMemory; every other shortening is the limit of the settings.
+            // A budget below the RAM limit of the settings is what the free RAM left of it.
             _memoryCause = !d.Shortened ? null
-                : d.Reason == StorageReason.LowMemory ? new LimitCause(LookbackLimit.LowRam, ram?.AvailableBytes ?? 0)
+                : d.BudgetBytes < budget ? new LimitCause(LookbackLimit.LowRam, ram?.AvailableBytes ?? 0)
                 : new LimitCause(LookbackLimit.RamLimit, budget);
             _memoryCutUtc = DateTime.MinValue;
             _memoryCutGen2 = -1;
             _memoryGrowth.Reset();
-            if (d.Shortened && !_lowMemoryAnnounced)
+            if (d.Shortened && d.Reason == StorageReason.DiskTooSmall)
+            {
+                if (!_diskCutAnnounced)
+                {
+                    _diskCutAnnounced = true;
+                    string where = fullDrive.Length > 0 ? fullDrive : L.T("dem Pufferlaufwerk", "the buffer drive");
+                    BufferInfo?.Invoke(this, L.T(
+                        $"Auf {where} ist zu wenig Platz für {DurationText.Format(lookback)} Rückblick. Der Buffer nutzt deshalb den Arbeitsspeicher und hält {DurationText.Format(d.LookbackSeconds)}.",
+                        $"There is too little space on {where} for a {DurationText.Format(lookback)} lookback. The buffer uses the RAM instead and keeps {DurationText.Format(d.LookbackSeconds)}."));
+                }
+            }
+            else if (d.Shortened && !_lowMemoryAnnounced)
             {
                 _lowMemoryAnnounced = true;
                 BufferInfo?.Invoke(this, L.T(
@@ -2688,8 +2716,8 @@ public sealed class ReplayBufferService : IDisposable
     /// game running out of memory. The freed blocks are collected at once (otherwise the OS sees nothing freed), and a second
     /// cut needs both a settle time and a gen-2 collection since the last one - without that hysteresis the guard kept
     /// cutting every tick for memory that was already free but not yet collected. Once there is room again for a while the
-    /// lookback grows back (<see cref="GrowMemory"/>). A cut below the configured length is remembered, and Auto uses the
-    /// disk at the next cold start (<see cref="StorageInputs"/>).
+    /// lookback grows back (<see cref="GrowMemory"/>). A cut below the configured length is remembered until then, and Auto
+    /// prefers the disk at a cold start in between (<see cref="StorageInputs"/>).
     /// Runs from one loop at a time (maintenance while recording, the pause guard while suspended).
     /// </summary>
     private void GuardMemory()
@@ -2779,6 +2807,8 @@ public sealed class ReplayBufferService : IDisposable
         _memoryCause = full ? null
             : seconds >= ceiling ? new LimitCause(LookbackLimit.RamLimit, limit)
             : new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
+        // The shortage is over: nothing is left to warn the next start about.
+        if (full) _record.WriteLowMemory(null);
         ApplyRingLength();
         Logger.Info($"RAM buffer: {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free for {GrowthWindow.QuietTime.TotalSeconds:0} s - " +
                     $"lookback {DurationText.Format(current)} -> {DurationText.Format(EffectiveDurationSeconds)}, budget {DiskPlan.FormatBytes(budget)}");

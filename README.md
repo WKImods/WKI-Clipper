@@ -152,7 +152,8 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
 - **Buffer storage:** *Automatic* keeps the lookback in **RAM** — no files, no SSD wear,
   nothing in Explorer — while it fits the RAM budget (the smaller of 2 GB and 15 % of your
   RAM) and the machine has room for a game beside it; the page shows how long that is on
-  your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder.
+  your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder. If
+  that drive cannot hold the whole length, *Automatic* uses whichever of the two holds more.
   *Memory (RAM)* and *Disk (hidden buffer folder)* force one or the other.
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
 - **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
@@ -164,9 +165,10 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
   writes matters.
 - **Low RAM or disk space:** when less than 10 % of the RAM (at least 1.5 GB, at most 3 GB) is
   free, the RAM lookback is shortened (oldest footage first) so the game keeps its memory. After
-  a minute with enough free RAM it grows back to the length you set. *Automatic* picks the disk at
-  new starts for 7 days after a cut, or until you change the storage setting. On disk, a length
-  that does not fit is shortened — or the buffer refuses to start — instead of filling the drive.
+  a minute with enough free RAM it grows back to the length you set. If you quit before that,
+  *Automatic* prefers the disk at new starts for 7 days, or until you change the storage setting.
+  On disk, a length that does not fit is shortened — or the buffer refuses to start — instead of
+  filling the drive.
 - **Gaps are marked, never hidden:** time missing inside the lookback — an Alt-Tab to
   another window in *Automatic* mode, a `Ctrl+F9` recording, a buffer restart — is bridged.
   The parts are joined into one MP4 with a chapter per part, and an automatic gallery note
