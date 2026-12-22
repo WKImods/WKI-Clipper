@@ -157,7 +157,7 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
   nothing in Explorer — while it fits the RAM budget (the smaller of 2 GB and 15 % of your
   RAM) and the machine has room for a game beside it; the page shows how long that is on
   your PC. Longer lookbacks go to a **hidden ring of segment files** in the buffer folder.
-  *Memory (RAM)* and *Disk (hidden buffer folder)* force one or the other.
+  *Memory only* and *Disk only* force one or the other.
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
 - **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
   reserve (8 GiB and 5 GiB by default). These apply to the volume of the configured buffer folder,

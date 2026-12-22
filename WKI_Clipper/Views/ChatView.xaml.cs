@@ -108,7 +108,11 @@ public partial class ChatView : UserControl
         Color color;
         string tip;
         bool missing = host.Chat.IsConnected && host.Chat.ChannelMissing;
-        if (missing)
+        if (!_invalidInputShown && ChatChannelSwitch.IsPending(host.Chat.IsEnabled, host.Chat.TargetChannel, Cfg.Channel))
+            ShowChannelWarning(L.T(
+                $"Der Chat läuft noch auf #{host.Chat.TargetChannel}. Enter im Kanalfeld schaltet auf #{Cfg.Channel} um.",
+                $"The chat is still on #{host.Chat.TargetChannel}. Press Enter in the channel box to switch to #{Cfg.Channel}."));
+        else if (missing)
             ShowChannelWarning(L.T(
                 $"Twitch kennt den Kanal #{host.Chat.Channel} nicht (mehr) — wurde er umbenannt oder ist er falsch geschrieben? Oben den neuen Namen oder den Link (twitch.tv/…) eintragen und Enter drücken.",
                 $"Twitch does not know the channel #{host.Chat.Channel} (anymore) — was it renamed or misspelled? Enter the new name or the link (twitch.tv/…) above and press Enter."));
@@ -273,7 +277,18 @@ public partial class ChatView : UserControl
 
     private void OnChannelKey(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) { CommitChannel(); e.Handled = true; }
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        // Only Enter switches a running chat: leaving the box may leave a half-typed, valid name behind.
+        if (CommitChannel()) SwitchRunningChat();
+    }
+
+    private void SwitchRunningChat()
+    {
+        if (App.Host is not { } host || !ChatChannelSwitch.IsPending(host.Chat.IsEnabled, host.Chat.TargetChannel, Cfg.Channel)) return;
+        Messages.Children.Clear();
+        host.Chat.Restart();
+        UpdateStatus();
     }
 
     private void OnChannelCommit(object sender, RoutedEventArgs e) => CommitChannel();
@@ -343,6 +358,7 @@ public partial class ChatView : UserControl
         else
         {
             if (!CommitChannel()) return;
+            if (ChatChannelSwitch.IsOtherChannel(host.Chat.TargetChannel, Cfg.Channel)) Messages.Children.Clear();
             host.Chat.Restart();
         }
         UpdateStatus();

@@ -676,6 +676,9 @@ public sealed class WidgetHost : IDisposable
     {
         // A modal edit dialog over the board goes with it (before the focus goes back, so the game gets it and not the dialog).
         CloseShortcutEditor();
+        // Before the widgets hide, so the focus goes from a closed preview to the board and from there to the game.
+        var gallery = Settings.GetOrAdd(WidgetId.Gallery);
+        if (MediaPreviewWindow.ClosesWithBoard(gallery.Pinned, gallery.Visible)) MediaPreviewWindow.CloseAll();
 
         // Persist what the user changed and has not been saved yet — never a spot the app chose.
         foreach (var (id, w) in _windows) CaptureGeometry(id, w, "board-close");

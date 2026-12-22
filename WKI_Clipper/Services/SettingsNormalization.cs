@@ -6,6 +6,9 @@ namespace WKI_Clipper.Services;
 
 internal static class SettingsNormalization
 {
+    internal const int MinVideoBitrate = 100_000;
+    internal const int MaxVideoBitrate = 500_000_000;
+
     internal static void Ensure(AppSettings s)
     {
         s.Audio ??= new();
@@ -75,7 +78,7 @@ internal static class SettingsNormalization
         s.Audio.OffsetMilliseconds = Math.Clamp(s.Audio.OffsetMilliseconds, -5000, 5000);
         if (string.IsNullOrWhiteSpace(s.Video.Codec)) s.Video.Codec = "h264_amf";
         s.Video.Framerate = Math.Clamp(s.Video.Framerate, 1, 240);
-        s.Video.Bitrate = Math.Clamp(s.Video.Bitrate, 100_000, 500_000_000);
+        s.Video.Bitrate = Math.Clamp(s.Video.Bitrate, MinVideoBitrate, MaxVideoBitrate);
         s.ReplayBuffer.DurationSeconds = Math.Clamp(s.ReplayBuffer.DurationSeconds, 15, 1800);
         s.ReplayBuffer.SegmentDurationSeconds = Math.Clamp(s.ReplayBuffer.SegmentDurationSeconds, 1, 30);
         s.ReplayBuffer.MaxDiskMB = Math.Clamp(s.ReplayBuffer.MaxDiskMB, 256, 65536);

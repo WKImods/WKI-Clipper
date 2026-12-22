@@ -43,6 +43,7 @@ public partial class CaptureView : UserControl
     // True while the monitor list is rebuilt: the SelectionChanged that causes is not a user pick.
     private bool _rebuildingMonitors;
     private TextBlock? _autoLiveText;
+    private TextBlock? _autoHelp;
 
     public CaptureView()
     {
@@ -149,14 +150,8 @@ public partial class CaptureView : UserControl
             TextWrapping = TextWrapping.Wrap
         };
         _autoPanel.Children.Add(_autoLiveText);
-        _autoPanel.Children.Add(new TextBlock
-        {
-            Style = (Style)FindResource("MutedStyle"),
-            TextWrapping = TextWrapping.Wrap,
-            Text = L.T(
-                "Freecam: Das Ziel folgt automatisch dem Fenster, das du anklickst (nach ~1,5 s Verweilzeit). Klickst du auf Arma, steht hier Arma — ohne manuelles Umstellen.\n\nLaufende Aufnahmen sind davon unberührt: Eine gestartete Strg+F9-Aufnahme bleibt bei ihrem Fenster, und ein F9-Clip enthält nur das gepinnte Fenster; Zeit in anderen Fenstern fehlt und wird als Lücke (Kapitel + Notiz) markiert.\n\nFür ein festes Stammspiel, das NIE wechseln soll (auch nicht beim Fokuswechsel), nutze den Fenster-Modus.",
-                "Freecam: the target automatically follows the window you click (after ~1.5 s dwell). Click into Arma and it reads Arma — no manual switching.\n\nRunning captures are untouched: a started Ctrl+F9 recording stays on its window, and an F9 clip only contains the pinned window; time spent in other windows is missing and marked as a gap (chapter + note).\n\nFor one main game that must NEVER switch (not even on focus change), use Window mode.")
-        });
+        _autoHelp = new TextBlock { Style = (Style)FindResource("MutedStyle"), TextWrapping = TextWrapping.Wrap };
+        _autoPanel.Children.Add(_autoHelp);
         _autoLongWarn = new TextBlock
         {
             Foreground = new SolidColorBrush(Color.FromRgb(0xE0, 0xA8, 0x40)),
@@ -233,7 +228,7 @@ public partial class CaptureView : UserControl
         // ---- Audio coupling ----
         var coupleBox = new CheckBox
         {
-            Content = L.T("Ton vom selben Ziel aufnehmen (empfohlen)", "Capture audio from the same target (recommended)"),
+            Content = GameAudioNotice.CoupleLabel + L.T(" (empfohlen)", " (recommended)"),
             IsChecked = host.Settings.Current.Capture.CoupleAudio,
             Foreground = (Brush)FindResource("TextBrush")
         };
@@ -265,6 +260,10 @@ public partial class CaptureView : UserControl
             actions.Children.Add(button);
         }
     }
+
+    private static string AutoHelp(string recordingKey, string clipKey) => L.T(
+        $"Freecam: Das Ziel folgt automatisch dem Fenster, das du anklickst (nach ~1,5 s Verweilzeit). Klickst du auf Arma, steht hier Arma — ohne manuelles Umstellen.\n\nLaufende Aufnahmen sind davon unberührt: Eine gestartete manuelle Aufnahme ({recordingKey}) bleibt bei ihrem Fenster, und ein gespeicherter Clip ({clipKey}) enthält nur das gepinnte Fenster; Zeit in anderen Fenstern fehlt und wird als Lücke (Kapitel + Notiz) markiert.\n\nFür ein festes Stammspiel, das NIE wechseln soll (auch nicht beim Fokuswechsel), nutze den Fenster-Modus.",
+        $"Freecam: the target automatically follows the window you click (after ~1.5 s dwell). Click into Arma and it reads Arma — no manual switching.\n\nRunning captures are untouched: a started manual recording ({recordingKey}) stays on its window, and a saved clip ({clipKey}) only contains the pinned window; time spent in other windows is missing and marked as a gap (chapter + note).\n\nFor one main game that must NEVER switch (not even on focus change), use Window mode.");
 
     private void SetMode(CaptureMode mode)
     {
@@ -361,6 +360,7 @@ public partial class CaptureView : UserControl
             };
             button.Content = label + "  (" + ClipActions.BindingHint(host.Settings.Current, id) + ")";
         }
+        if (_autoHelp is not null) _autoHelp.Text = AutoHelp(recordingKey, clipKey);
         if (_diagnosticsText is not null)
         {
             string readiness = host.IsDetectingCodecs
@@ -421,23 +421,22 @@ public partial class CaptureView : UserControl
             _noteText!.Visibility = Visibility.Collapsed;
         }
 
-        if (host.ReplayBuffer.IsRunning)
+        var buffer = host.ReplayBuffer.Status;   // read once: every number of the line belongs together
+        if (buffer.Running)
         {
             _bufferDot!.Fill = new SolidColorBrush(Green);
-            string avail = DurationText.FormatActual(host.ReplayBuffer.AvailableSeconds());
-            string limited = host.ReplayBuffer.DiskLimited ? L.T(" (gekürzt: wenig Platz)", " (shortened: low space)")
-                           : host.ReplayBuffer.MemoryLimited ? L.T(" (gekürzt: wenig Arbeitsspeicher)", " (shortened: low RAM)") : "";
+            string lookback = BufferStatusText.Lookback(buffer, settings.ReplayBuffer.SegmentDurationSeconds);
             string storage = host.ReplayBuffer.StorageLine is { } line ? " · " + line : "";
-            // The "shortened" hint belongs to the ring value ({avail}), so it sits right behind it; F9 may save less
-            // (a game's own length) - the note comes after.
+            // F9 may save less than the ring holds (a game's own length) - the note comes after the ring values.
             string shorter = host.F9StatusNote() is { } note ? " · " + note : "";
-            _bufferText!.Text = L.T($"Buffer aktiv · {avail} verfügbar{limited} · Clip speichern ({clipKey}){shorter}{storage}",
-                                    $"Buffer active · {avail} available{limited} · Save clip ({clipKey}){shorter}{storage}");
+            _bufferText!.Text = L.T($"Buffer aktiv · {lookback} · Clip speichern ({clipKey}){shorter}{storage}",
+                                    $"Buffer active · {lookback} · Save clip ({clipKey}){shorter}{storage}");
         }
         else
         {
             _bufferDot!.Fill = new SolidColorBrush(Grey);
-            _bufferText!.Text = L.T($"Buffer aus · Start ({bufferKey})", $"Buffer off · Start ({bufferKey})");
+            string why = BufferStatusText.Stopped(buffer) is { } reason ? ": " + reason : "";
+            _bufferText!.Text = L.T($"Buffer aus{why} · Start ({bufferKey})", $"Buffer off{why} · Start ({bufferKey})");
         }
 
         if (host.ManualRecording.IsRecording)
@@ -501,10 +500,12 @@ public partial class CaptureView : UserControl
 
     private FrameworkElement MakeIconRow(System.Windows.Shapes.Ellipse dot, TextBlock text)
     {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2) };
-        sp.Children.Add(dot);
-        sp.Children.Add(text);
-        return sp;
+        // A DockPanel gives the text the remaining width, so it wraps; a horizontal StackPanel would cut it off.
+        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+        DockPanel.SetDock(dot, Dock.Left);
+        row.Children.Add(dot);
+        row.Children.Add(text);
+        return row;
     }
 
     private System.Windows.Shapes.Ellipse MakeDot() => new()

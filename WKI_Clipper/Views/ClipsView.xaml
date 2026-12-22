@@ -48,7 +48,6 @@
                    DockPanel.Dock="Top"
                    Visibility="Collapsed"
                    Style="{StaticResource MutedStyle}"
-                   Text="Keine Dateien gefunden. Drück F9 für nen Clip oder F10 für nen Screenshot."
                    Margin="0,12,0,0" />
 
         <ScrollViewer x:Name="ItemsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
