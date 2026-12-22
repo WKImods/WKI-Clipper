@@ -67,7 +67,11 @@ public partial class VideoSettingsView : UserControl
             WatchGame(host0);
             _refreshAddCurrent?.Invoke();
         }
-        if (VideoRows.Children.Count > 0) return;
+        if (VideoRows.Children.Count > 0)
+        {
+            _refreshBufferHint?.Invoke();
+            return;
+        }
         var host = App.Host;
         if (host is null) return;
 
@@ -179,13 +183,16 @@ public partial class VideoSettingsView : UserControl
         };
         _customBitrateBox.LostFocus += (_, _) =>
         {
-            if (int.TryParse(_customBitrateBox.Text.Replace("_", "").Replace(" ", ""), out var bps))
+            bool clamped = false;
+            if (BitrateInput.TryParse(_customBitrateBox.Text, out var bps, out clamped))
             {
                 host.Settings.Current.Video.Bitrate = bps;
                 host.Settings.Save();
                 host.ReplayBuffer.RequestRestart();
             }
-            UpdateBitrateHint(host);
+            // Shows what really applies: the clamped value, or the old one after unreadable input.
+            _customBitrateBox.Text = host.Settings.Current.Video.Bitrate.ToString();
+            UpdateBitrateHint(host, clamped);
         };
         VideoRows.Children.Add(LabeledRow(L.T("Bitrate (bps)", "Bitrate (bps)"), _customBitrateBox));
 
@@ -208,7 +215,7 @@ public partial class VideoSettingsView : UserControl
         // Buffer rows
         var bufferEnabled = new System.Windows.Controls.CheckBox
         {
-            Content = L.T("Buffer aktiv (auto-Start beim App-Start)", "Buffer active (auto-start with the app)"),
+            Content = L.T("Replay-Buffer eingeschaltet", "Replay buffer switched on"),
             IsChecked = host.Settings.Current.ReplayBuffer.Enabled,
             Foreground = (Brush)FindResource("TextBrush"),
             Margin = new Thickness(0, 0, 0, 8)
@@ -242,10 +249,7 @@ public partial class VideoSettingsView : UserControl
         _bufferLongNote = new TextBlock
         {
             Style = (Style)FindResource("MutedStyle"), Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap,
-            Visibility = Visibility.Collapsed,
-            Text = L.T("Lange Rückblicke: Für lückenlose Beweise das Aufnahme-Ziel „Ganzer Monitor“ oder „Bestimmtes Fenster“ wählen. In „Automatik“ fehlt die Zeit in anderen Fenstern (Alt-Tab) — sie wird im Clip als Kapitel und Notiz markiert. Strg+F9-Aufnahmen pausieren den Buffer. Fenstergröße/Vollbild, Codec oder FPS ändern beendet den bisherigen Rückblick. Ein 30-min-Clip braucht je nach Platte 20–90 s zum Speichern; ",
-                       "Long lookbacks: for gap-free evidence choose the capture target “Whole monitor” or “Specific window”. In “Automatic” the time spent in other windows (Alt-Tab) is missing — it is marked in the clip as a chapter and a note. Ctrl+F9 recordings pause the buffer. Changing the window size/fullscreen, codec or FPS ends the previous lookback. A 30 min clip takes 20–90 s to save depending on the disk; ")
-                   + SaveKeyHints.BlockedMeanwhile(host.Settings.Current)   // the user's own keys, not the defaults
+            Visibility = Visibility.Collapsed
         };
         // "Automatisch" names what Auto really keeps in RAM on this machine with these settings (not a fixed "5 min").
         System.Windows.Controls.ComboBoxItem? autoItem = null;
@@ -263,6 +267,7 @@ public partial class VideoSettingsView : UserControl
         {
             if (autoItem is not null) autoItem.Content = AutoLabel();
             if (_bufferHint is null || _bufferDiskWarn is null || _bufferLongNote is null) return;
+            _bufferLongNote.Text = LongLookbackNote(host.Settings.Current);
             int idx = bufferDur.SelectedIndex;
             if (idx < 0 || idx >= bufferValues.Length) return;
             int global = bufferValues[idx];
@@ -290,8 +295,8 @@ public partial class VideoSettingsView : UserControl
             if (storage.Kind == BufferStorageKind.Memory)
             {
                 _bufferHint.Text = L.T(
-                    $"Bestimmt, wie viel F9 speichert. Zwischenspeicher: Arbeitsspeicher, ca. {DiskPlan.FormatBytes(storage.EstimatedBytes)} (Grenze {DiskPlan.FormatBytes(storage.BudgetBytes)}) — keine Dateien auf der Platte, kein SSD-Verschleiß.",
-                    $"Determines how much F9 saves. Buffer storage: RAM, about {DiskPlan.FormatBytes(storage.EstimatedBytes)} (limit {DiskPlan.FormatBytes(storage.BudgetBytes)}) — no files on the disk, no SSD wear.");
+                    $"Bestimmt, wie viel ein gespeicherter Clip ({ClipActions.BindingHint(host.Settings.Current, HotkeyActions.SaveReplay)}) enthält. Zwischenspeicher: Arbeitsspeicher, ca. {DiskPlan.FormatBytes(storage.EstimatedBytes)} (Grenze {DiskPlan.FormatBytes(storage.BudgetBytes)}) — keine Dateien auf der Platte, kein SSD-Verschleiß.",
+                    $"Determines how much a saved clip ({ClipActions.BindingHint(host.Settings.Current, HotkeyActions.SaveReplay)}) contains. Buffer storage: RAM, about {DiskPlan.FormatBytes(storage.EstimatedBytes)} (limit {DiskPlan.FormatBytes(storage.BudgetBytes)}) — no files on the disk, no SSD wear.");
                 if (storage.Shortened)
                 {
                     _bufferDiskWarn.Text = L.T($"Zu wenig Arbeitsspeicher — der Buffer läuft nur mit {DurationText.Format(storage.LookbackSeconds)}. Für längere Rückblicke „Automatisch“ oder „Festplatte“ wählen.",
@@ -588,6 +593,14 @@ public partial class VideoSettingsView : UserControl
         return panel;
     }
 
+    private static string LongLookbackNote(AppSettings settings)
+    {
+        string recordingKey = ClipActions.BindingHint(settings, HotkeyActions.ToggleRecording);
+        return L.T($"Lange Rückblicke: Für lückenlose Beweise das Aufnahme-Ziel „Ganzer Monitor“ oder „Bestimmtes Fenster“ wählen. In „Automatik“ fehlt die Zeit in anderen Fenstern (Alt-Tab) — sie wird im Clip als Kapitel und Notiz markiert. Manuelle Aufnahmen ({recordingKey}) pausieren den Buffer. Fenstergröße/Vollbild, Codec oder FPS ändern beendet den bisherigen Rückblick. Ein 30-min-Clip braucht je nach Platte 20–90 s zum Speichern; ",
+                   $"Long lookbacks: for gap-free evidence choose the capture target “Whole monitor” or “Specific window”. In “Automatic” the time spent in other windows (Alt-Tab) is missing — it is marked in the clip as a chapter and a note. Manual recordings ({recordingKey}) pause the buffer. Changing the window size/fullscreen, codec or FPS ends the previous lookback. A 30 min clip takes 20–90 s to save depending on the disk; ")
+               + SaveKeyHints.BlockedMeanwhile(settings);   // the user's own keys, not the defaults
+    }
+
     /// <summary>
     /// The list entry for the current setting: the exact length, otherwise the largest offered length below it
     /// (a hand-edited 100 s shows 90 s), otherwise 60 s.
@@ -639,20 +652,16 @@ public partial class VideoSettingsView : UserControl
         catch { _resolutionHint.Text = ""; }
     }
 
-    private void UpdateBitrateHint(AppHost host)
+    private void UpdateBitrateHint(AppHost host, bool clamped = false)
     {
         if (_bitrateHint is null) return;
-        var v = host.Settings.Current.Video;
-        if (v.Quality == QualityPreset.Custom)
+        var source = host.ReplayBuffer.CurrentPlan?.Source;
+        if (source is null)
         {
-            _bitrateHint.Text = L.T($"Manuell: {v.Bitrate / 1_000_000} Mbps", $"Manual: {v.Bitrate / 1_000_000} Mbps");
+            try { source = CaptureTargetResolver.Resolve(host.Settings.Current.Capture, host.Settings.Current).Source; }
+            catch (InvalidOperationException) { }   // no monitor to capture: the hint uses the WQHD base
         }
-        else
-        {
-            var bps = QualityPresets.ComputeBitrate(v.Quality, v.Resolution);
-            _bitrateHint.Text = L.T($"Effektive Bitrate: {bps / 1_000_000} Mbps (errechnet aus Qualität × Auflösung)",
-                                    $"Effective bitrate: {bps / 1_000_000} Mbps (derived from quality × resolution)");
-        }
+        _bitrateHint.Text = BitrateInput.Hint(host.Settings.Current, source, clamped);
         _refreshBufferHint?.Invoke();
     }
 

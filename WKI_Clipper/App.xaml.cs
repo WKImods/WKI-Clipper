@@ -40,7 +40,7 @@ public partial class App : Application
         DispatcherUnhandledException += (s, ex) =>
         {
             Logger.Error("Dispatcher unhandled exception", ex.Exception);
-            MessageBox.Show("Unhandled error: " + ex.Exception.Message
+            MessageBox.Show(L.T("Unerwarteter Fehler: ", "Unhandled error: ") + ex.Exception.Message
                 + "\n\nLog: " + Logger.Path, "WKI Clipper", MessageBoxButton.OK, MessageBoxImage.Error);
             ex.Handled = true;
         };
@@ -272,7 +272,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             Logger.Error("Startup failure", ex);
-            MessageBox.Show("Startup-Fehler: " + ex.Message + "\n\nSiehe Log:\n" + Logger.Path,
+            MessageBox.Show(L.T("Startup-Fehler: ", "Startup error: ") + ex.Message + L.T("\n\nSiehe Log:\n", "\n\nSee the log:\n") + Logger.Path,
                 "WKI Clipper", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
@@ -422,14 +422,40 @@ public partial class App : Application
         base.OnSessionEnding(e);
     }
 
+    private bool _resetAndRestart;
+
+    /// <summary>"Reset all settings": shuts down, then deletes the settings and starts again from <see cref="OnExit"/>.</summary>
+    internal void ResetSettingsAndRestart()
+    {
+        _resetAndRestart = true;
+        Shutdown();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         if (_clickerHostMode) { base.OnExit(e); return; }
         Logger.Info("App exiting.");
-        try { _widgetHost?.Dispose(); } catch { }
-        try { Host?.Dispose(); } catch { }
-        try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
-        _singleInstanceMutex?.Dispose();
+        ExitSequence.Run(
+            teardown: () =>
+            {
+                try { _widgetHost?.Dispose(); } catch { }
+                try { Host?.Dispose(); } catch { }
+            },
+            // Includes settings.json.bak: Load() would otherwise restore the old settings from it.
+            reset: _resetAndRestart ? () => Host.Settings.DeleteSettingsFiles() : null,
+            release: () =>
+            {
+                try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+                _singleInstanceMutex?.Dispose();
+            },
+            restart: _resetAndRestart ? StartNewInstance : null,
+            log: Logger.Error);
         base.OnExit(e);
+    }
+
+    private static void StartNewInstance()
+    {
+        var exe = Environment.ProcessPath ?? throw new InvalidOperationException("The path of the program is unknown.");
+        using var started = System.Diagnostics.Process.Start(exe);
     }
 }

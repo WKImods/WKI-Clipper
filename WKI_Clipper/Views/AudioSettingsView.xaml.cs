@@ -32,6 +32,13 @@ public partial class AudioSettingsView : UserControl
     private System.Windows.Controls.ComboBox? _sysBox;
     private System.Windows.Controls.CheckBox? _micEnable;
     private System.Windows.Controls.CheckBox? _sysEnable;
+    // Both say the same: the Capture tab's coupling records the game's sound whatever is chosen here.
+    private TextBlock? _sysCoupleNote;
+    private TextBlock? _gameCoupleNote;
+    private TextBlock? _gameStatusText;
+    private AppHost? _settingsHost;
+    // Saved devices that are not connected: listed for display only, there is nothing to meter.
+    private readonly HashSet<string> _missingDevices = new();
 
     public AudioSettingsView()
     {
@@ -63,8 +70,57 @@ public partial class AudioSettingsView : UserControl
             RowsContainer.Children.Add(BuildSoundCuesCard(host));
         }
 
+        // The coupling lives on the Capture tab, which can change while this view is open.
+        if (_settingsHost is null)
+        {
+            _settingsHost = host;
+            host.Settings.SettingsChanged += OnSettingsChanged;
+        }
+        ApplyCoupling(host);
         UpdateMeterVisibility();
     }
+
+    private void OnSettingsChanged(object? sender, Models.AppSettings settings)
+        => Dispatcher.BeginInvoke(new Action(() => { if (_settingsHost is { } host) ApplyCoupling(host); }));
+
+    private static GameAudioNotice CurrentNotice(AppHost host)
+    {
+        var s = host.Settings.Current;
+        return GameAudioNotice.For(s.Capture.CoupleAudio, s.Capture.Mode, s.Audio.RecordSystemSound);
+    }
+
+    private void ApplyCoupling(AppHost host)
+    {
+        var notice = CurrentNotice(host);
+        // "Only game audio" / "all sounds" would contradict the note: the coupling decides while a game is recorded.
+        if (_gameStatusText is not null)
+            _gameStatusText.Visibility = notice.Note is null ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var note in new[] { _sysCoupleNote, _gameCoupleNote })
+        {
+            if (note is null) continue;
+            note.Text = notice.Note ?? "";
+            note.Visibility = notice.Note is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (_sysStatusDot is null) return;
+        if (notice.State == SystemSoundState.GameOnly)
+        {
+            _sysStatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xE0, 0xA8, 0x40));
+            _sysStatusDot.ToolTip = notice.Note;
+        }
+        else
+        {
+            UpdateStatusDot(_sysStatusDot, notice.State == SystemSoundState.On, true);
+            _sysStatusDot.ToolTip = null;
+        }
+    }
+
+    private TextBlock MakeCoupleNote() => new()
+    {
+        Foreground = new SolidColorBrush(Color.FromRgb(0xE0, 0xA8, 0x40)),
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 0, 0, 8),
+        Visibility = Visibility.Collapsed
+    };
 
     private void OnAudioTab(object sender, RoutedEventArgs e)
     {
@@ -359,6 +415,9 @@ public partial class AudioSettingsView : UserControl
             Margin = new Thickness(0, 0, 0, 6)
         });
 
+        _gameCoupleNote = MakeCoupleNote();
+        stack.Children.Add(_gameCoupleNote);
+
         // Radio: AllAudio vs GameOnly
         var radioAll = new System.Windows.Controls.RadioButton
         {
@@ -415,6 +474,7 @@ public partial class AudioSettingsView : UserControl
             Margin = new Thickness(0, 4, 0, 0)
         };
         UpdateGameStatus(statusText, host);
+        _gameStatusText = statusText;
         pickerPanel.Children.Add(statusText);
 
         stack.Children.Add(pickerPanel);
@@ -627,18 +687,23 @@ public partial class AudioSettingsView : UserControl
             valueLabel.Text = v + " ms";
             host.Settings.Current.Audio.OffsetMilliseconds = v;
         };
-        slider.LostMouseCapture += (_, _) =>
+        int applied = host.Settings.Current.Audio.OffsetMilliseconds;
+        void Apply()
         {
+            applied = host.Settings.Current.Audio.OffsetMilliseconds;
             host.Settings.Save();
             host.ReplayBuffer.RequestRestart();
-        };
+        }
+        slider.LostMouseCapture += (_, _) => Apply();
+        // The keyboard moves the slider without a mouse capture. Tabbing past it changes nothing and restarts nothing.
+        slider.PreviewKeyUp += (_, _) => { if (host.Settings.Current.Audio.OffsetMilliseconds != applied) Apply(); };
 
         stack.Children.Add(valueLabel);
         stack.Children.Add(slider);
 
         var resetBtn = new System.Windows.Controls.Button
         {
-            Content = L.T("Auf Standard (-150 ms) zurücksetzen", "Reset to default (-150 ms)"),
+            Content = L.T("-150 ms setzen", "Set -150 ms"),
             Padding = new Thickness(10, 6, 10, 6),
             HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
             Margin = new Thickness(0, 12, 0, 0)
@@ -647,8 +712,7 @@ public partial class AudioSettingsView : UserControl
         {
             slider.Value = -150;
             host.Settings.Current.Audio.OffsetMilliseconds = -150;
-            host.Settings.Save();
-            host.ReplayBuffer.RequestRestart();
+            Apply();
         };
         stack.Children.Add(resetBtn);
 
@@ -659,6 +723,11 @@ public partial class AudioSettingsView : UserControl
     {
         StopMeter();
         FlushSoundSettings();
+        if (_settingsHost is not null)
+        {
+            _settingsHost.Settings.SettingsChanged -= OnSettingsChanged;
+            _settingsHost = null;
+        }
     }
 
     private void StartMeter()
@@ -688,23 +757,24 @@ public partial class AudioSettingsView : UserControl
         if (host is null || _enumerator is null) return;
 
         // Resolve devices from current selection.
-        if (_micBox?.SelectedItem is AudioDeviceInfo m && (_micDevice == null || _micDevice.ID != m.Id))
+        if (_micBox?.SelectedItem is AudioDeviceInfo m && !_missingDevices.Contains(m.Id) && (_micDevice == null || _micDevice.ID != m.Id))
             _micDevice = ResolveDevice(_enumerator, DataFlow.Capture, m);
-        if (_sysBox?.SelectedItem is AudioDeviceInfo s && (_sysDevice == null || _sysDevice.ID != s.Id))
+        if (_sysBox?.SelectedItem is AudioDeviceInfo s && !_missingDevices.Contains(s.Id) && (_sysDevice == null || _sysDevice.ID != s.Id))
             _sysDevice = ResolveDevice(_enumerator, DataFlow.Render, s);
 
         TryUpdate(_micDevice, _micMeter, _micMeterText, _micEnable?.IsChecked ?? false);
-        TryUpdate(_sysDevice, _sysMeter, _sysMeterText, _sysEnable?.IsChecked ?? false);
+        TryUpdate(_sysDevice, _sysMeter, _sysMeterText, _sysEnable?.IsChecked ?? false,
+            CurrentNotice(host).State == SystemSoundState.GameOnly ? L.T("nur Spielton", "game audio only") : null);
     }
 
     private static void TryUpdate(MMDevice? dev, System.Windows.Shapes.Rectangle? meter,
-                                  TextBlock? text, bool enabled)
+                                  TextBlock? text, bool enabled, string? disabledText = null)
     {
         if (meter is null) return;
         if (dev is null || !enabled)
         {
             meter.Width = 0;
-            if (text != null) text.Text = enabled ? L.T("kein Gerät", "no device") : L.T("aus", "off");
+            if (text != null) text.Text = enabled ? L.T("kein Gerät", "no device") : disabledText ?? L.T("aus", "off");
             return;
         }
         try
@@ -783,7 +853,7 @@ public partial class AudioSettingsView : UserControl
 
         stack.Children.Add(header);
 
-        _micBox = BuildDeviceComboBox(host.AudioDevices.ListMicrophones().ToList(),
+        _micBox = BuildDeviceComboBox(host.AudioDevices.ListMicrophones(), AudioDeviceKind.Capture,
             host.Settings.Current.Audio.MicDeviceId);
         _micBox.SelectionChanged += (_, _) =>
         {
@@ -861,8 +931,10 @@ public partial class AudioSettingsView : UserControl
         header.Children.Add(_sysEnable);
 
         stack.Children.Add(header);
+        _sysCoupleNote = MakeCoupleNote();
+        stack.Children.Add(_sysCoupleNote);
 
-        _sysBox = BuildDeviceComboBox(host.AudioDevices.ListRenderDevices().ToList(),
+        _sysBox = BuildDeviceComboBox(host.AudioDevices.ListRenderDevices(), AudioDeviceKind.Render,
             host.Settings.Current.Audio.SystemDeviceId);
         _sysBox.SelectionChanged += (_, _) =>
         {
@@ -935,21 +1007,18 @@ public partial class AudioSettingsView : UserControl
         return $"{v:F2}×  ·  {(db >= 0 ? "+" : "")}{db:F1} dB";
     }
 
-    private static System.Windows.Controls.ComboBox BuildDeviceComboBox(
-        IReadOnlyList<AudioDeviceInfo> devices, string? selectedIdOrName)
+    private System.Windows.Controls.ComboBox BuildDeviceComboBox(
+        IReadOnlyList<AudioDeviceInfo> devices, AudioDeviceKind kind, string? selectedIdOrName)
     {
         var box = new System.Windows.Controls.ComboBox
         {
             MinWidth = 320,
             DisplayMemberPath = nameof(AudioDeviceInfo.Name)
         };
-        int select = 0;
-        for (int i = 0; i < devices.Count; i++)
-        {
-            box.Items.Add(devices[i]);
-            if (devices[i].Id == selectedIdOrName || devices[i].Name == selectedIdOrName) select = i;
-        }
-        if (devices.Count > 0) box.SelectedIndex = select;
+        var choices = AudioDeviceChoices.Build(devices, kind, selectedIdOrName);
+        if (choices.MissingId is { } missing) _missingDevices.Add(missing);
+        foreach (var device in choices.Items) box.Items.Add(device);
+        box.SelectedIndex = choices.Selected;
         return box;
     }
 
@@ -1061,8 +1130,7 @@ public partial class AudioSettingsView : UserControl
             WasapiCapture capture;
             if (isMic)
             {
-                var info = host.AudioDevices.ListMicrophones()
-                    .FirstOrDefault(d => d.Id == host.Settings.Current.Audio.MicDeviceId)
+                var info = AudioDeviceChoices.Saved(host.AudioDevices.ListMicrophones(), host.Settings.Current.Audio.MicDeviceId)
                     ?? host.AudioDevices.GetDefaultMicrophone();
                 if (info is null) { MessageBox.Show(L.T("Kein Mikrofon gefunden.", "No microphone found.")); return; }
                 device = enumerator.GetDevice(info.Id);
@@ -1070,8 +1138,7 @@ public partial class AudioSettingsView : UserControl
             }
             else
             {
-                var info = host.AudioDevices.ListRenderDevices()
-                    .FirstOrDefault(d => d.Id == host.Settings.Current.Audio.SystemDeviceId)
+                var info = AudioDeviceChoices.Saved(host.AudioDevices.ListRenderDevices(), host.Settings.Current.Audio.SystemDeviceId)
                     ?? host.AudioDevices.GetDefaultRenderDevice();
                 if (info is null) { MessageBox.Show(L.T("Kein Wiedergabegerät gefunden.", "No playback device found.")); return; }
                 device = enumerator.GetDevice(info.Id);

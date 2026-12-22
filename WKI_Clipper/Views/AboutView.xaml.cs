@@ -149,7 +149,8 @@ public partial class AboutView : UserControl
 
         var bufBox = new System.Windows.Controls.CheckBox
         {
-            Content = L.T("Replay-Buffer beim App-Start automatisch starten", "Start replay buffer automatically with the app"),
+            Content = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = L.T("Replay-Buffer beim App-Start starten (wenn er unter Video eingeschaltet ist)",
+                          "Start the replay buffer with the app (if it is switched on under Video)") },
             IsChecked = host.Settings.Current.Behavior.StartBufferOnLaunch,
             Foreground = (Brush)FindResource("TextBrush"),
             Margin = new Thickness(0, 0, 0, 12)
