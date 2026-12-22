@@ -30,6 +30,38 @@ public sealed class ManualRecordingTests
         "[h264_amf @ 0000020b] Encoder failed\n" +
         "Conversion failed!";
 
+    // ---- the captured window or a sound source ends the recording ----
+
+    [Fact]
+    public async Task A_closed_or_resized_window_ends_the_recording_without_a_failure_note()
+    {
+        using var env = new RecordingEnv(TestDisplays.Topology(TestDisplays.Lg()));
+        string first = env.Recording.Start();
+        env.WriteFootage(first);
+
+        await env.Recording.HandleSourceEnd(() => true, "Fenster geschlossen", failed: false);
+
+        // The stop was asked for: also with a display change right before it, the recording ends here.
+        Assert.Equal(PartExitAction.Saved, env.Recording.OnPartExited(first, 1, stopRequested: false, ModeChangeStderr));
+        var result = Assert.Single(env.Stopped);
+        Assert.True(result.Success);
+        Assert.Null(result.Note);
+        Assert.Single(env.Starts);
+    }
+
+    [Fact]
+    public async Task A_broken_source_still_ends_the_recording_with_its_reason()
+    {
+        using var env = new RecordingEnv(TestDisplays.Topology(TestDisplays.Lg()));
+        string first = env.Recording.Start();
+        env.WriteFootage(first);
+
+        await env.Recording.HandleSourceEnd(() => true, "device removed", failed: true);
+
+        Assert.Equal(PartExitAction.Saved, env.Recording.OnPartExited(first, 0, stopRequested: false, ""));
+        Assert.Contains("device removed", Assert.Single(env.Stopped).Note);
+    }
+
     // ---- a part ffmpeg was killed on while it finished (faststart writes the index last) ----
 
     /// <summary>What a killed faststart part looks like: footage, but no moov (its index comes last).</summary>

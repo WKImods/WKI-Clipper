@@ -134,7 +134,7 @@ public sealed class ManualRecordingService : IDisposable
         _audio = new AudioTrackSet(_settings.Current, plan.SysMode, plan.AudioPid);
         AudioWarning = null;
         var sourceAudio = _audio;
-        _audio.SourceFailed += reason => HandleSourceFailure(() => ReferenceEquals(sourceAudio, _audio), reason);
+        _audio.SourceFailed += reason => HandleSourceEnd(() => ReferenceEquals(sourceAudio, _audio), reason, failed: true);
         IReadOnlyList<string>? audioArgs = null;
         if (_audio.HasAnyAudio())
         {
@@ -172,7 +172,9 @@ public sealed class ManualRecordingService : IDisposable
                     // Window closed/resized mid-recording: stop gracefully so the
                     // file stays playable up to this point.
                     Logger.Info($"ManualRecording: WGC-Ziel ungültig ({reason}) — Aufnahme wird sauber beendet");
-                    HandleSourceFailure(() => ReferenceEquals(ownWgcLocal, _wgc), reason);
+                    // A window that never delivered a picture did not merely change: that recording must say why it is empty.
+                    bool failed = ownWgcLocal.Failed || WgcWindowCapture.IsBlocked(plan.Hwnd);
+                    HandleSourceEnd(() => ReferenceEquals(ownWgcLocal, _wgc), reason, failed);
                 };
                 _wgc.Start();
             }
@@ -453,14 +455,18 @@ public sealed class ManualRecordingService : IDisposable
 
     private DisplayTopology TopologyNow() => (Topology ?? DisplayTopologyCache.Shared).Get();
 
-    private void HandleSourceFailure(Func<bool> current, string reason)
+    /// <summary>
+    /// A source of the running recording ended, so the recording ends too - the file stays playable up to here.
+    /// </summary>
+    /// <param name="failed">False when the captured window merely changed its size or was closed: a normal end, without a note.</param>
+    internal Task HandleSourceEnd(Func<bool> current, string reason, bool failed)
     {
-        _ = Task.Run(() =>
+        return Task.Run(() =>
         {
             lock (_gate)
             {
                 if (_stopRequested || !current() || !IsRecording) return Task.CompletedTask;
-                _sourceFailure = L.T($"Aufnahmequelle ausgefallen: {reason}", $"Capture source failed: {reason}");
+                if (failed) _sourceFailure = L.T($"Aufnahmequelle ausgefallen: {reason}", $"Capture source failed: {reason}");
                 return StopAsync();
             }
         });
