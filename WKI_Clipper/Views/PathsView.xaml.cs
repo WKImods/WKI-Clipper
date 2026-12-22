@@ -98,12 +98,8 @@ public partial class PathsView : UserControl
 
             try
             {
-                // Includes settings.json.bak: Load() would otherwise restore the old settings from it.
-                host.Settings.DeleteSettingsFiles();
-                MessageBox.Show(L.T("Settings gelöscht. App startet neu.", "Settings deleted. App is restarting."), "OK", MessageBoxButton.OK);
-                var exe = Process.GetCurrentProcess().MainModule?.FileName;
-                if (exe != null) Process.Start(exe);
-                Application.Current.Shutdown();
+                MessageBox.Show(L.T("Die Settings werden zurückgesetzt. App startet neu.", "Settings will be reset. App is restarting."), "OK", MessageBoxButton.OK);
+                ((App)Application.Current).ResetSettingsAndRestart();
             }
             catch (Exception ex) { Logger.Error("reset all failed", ex); }
         };
