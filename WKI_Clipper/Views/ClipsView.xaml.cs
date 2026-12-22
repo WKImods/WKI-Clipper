@@ -247,7 +247,7 @@ public partial class ClipsView : UserControl
             var label = f switch
             {
                 MediaFilter.All         => L.T("Alle", "All"),
-                MediaFilter.Clips       => "Clips (F9)",
+                MediaFilter.Clips       => "Clips",
                 MediaFilter.Recordings  => "Recordings",
                 MediaFilter.Screenshots => "Screenshots",
                 MediaFilter.Compressed  => L.T("Komprimiert", "Compressed"),
