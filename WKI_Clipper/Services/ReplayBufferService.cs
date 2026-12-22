@@ -117,6 +117,11 @@ public sealed class ReplayBufferService : IDisposable
     private volatile LimitCause? _diskCause;
     private volatile LimitCause? _stopCause;
     private int _lastAnnouncedCap = -1;
+    private readonly GrowthWindow _diskGrowth = new();
+    // One toast per session for a drive that fills up while recording.
+    private bool _diskCutAnnounced;
+    // The buffer had to stop for a full drive: none of its segments may stay behind (read by the prune, a start clears it).
+    private volatile bool _dropDiskRing;
     // What the disk ring occupies at the running lookback (status line).
     private long _diskRingBytes;
     private sealed record SaveReservation(string Volume, long Bytes, string Part, string? Intermediate)
@@ -211,6 +216,9 @@ public sealed class ReplayBufferService : IDisposable
     /// <summary>The free RAM the storage decision and the low-RAM guard see, and the clock of the guards (tests set their own).</summary>
     internal Func<RamStatus?> ReadRam { get; set; } = PhysicalMemory.Read;
     internal Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
+
+    /// <summary>The free space the disk plan and the disk guard see (tests set their own).</summary>
+    internal FreeSpaceProbe ProbeFreeSpace { get; set; } = DiskProbe.TryGetFreeSpace;
 
     /// <summary>
     /// Tests: replaces starting the run (storage, audio, ffmpeg) once its plan is resolved; the run then counts as started
@@ -496,6 +504,7 @@ public sealed class ReplayBufferService : IDisposable
         _sleepAnnounced = false;
         _soundOffReason = null;
         _soundOffAnnounced = false;
+        _diskCutAnnounced = false;
     }
 
     // Assumes _lifecycleLock is held.
@@ -595,6 +604,8 @@ public sealed class ReplayBufferService : IDisposable
 
         // RAM or disk for this run, then: does the lookback fit there? Decided before anything is started.
         _stopCause = null;
+        _dropDiskRing = false;
+        _diskGrowth.Reset();
         var storage = DecideStorage(clearHistory);
         bool memoryMode = storage.Kind == BufferStorageKind.Memory && _memory is not null;
         if (memoryMode)
@@ -603,7 +614,12 @@ public sealed class ReplayBufferService : IDisposable
             _diskLimited = false;
             _diskCause = null;
         }
-        else if (!DecideDiskPlan(plan)) return;
+        else if (!DecideDiskPlan(plan))
+        {
+            // A warm restart on a drive that filled up: the ring of the run before is of no use any more, and it is in the way.
+            if (_stopCause is { } full) DropDiskRing(full);
+            return;
+        }
 
         CurrentPlan = plan;
         _lastStartedSource = plan.Source;
@@ -1081,7 +1097,7 @@ public sealed class ReplayBufferService : IDisposable
         long videoBps = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, source);
         long segBytes = DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(segSec, videoBps), observedBps, segSec);
         long required = DiskPlan.RequiredBytes(durationSeconds, segSec, segBytes);
-        if (!DiskProbe.TryGetFreeSpace(dir, out long free, out string drive, out string volume))
+        if (!ProbeFreeSpace(dir, out long free, out string drive, out string volume))
             return new DiskForecast(durationSeconds, required, 0, "", false,
                 new DiskDecision(0, false, true, required, 0));
 
@@ -1193,7 +1209,7 @@ public sealed class ReplayBufferService : IDisposable
         {
             if (!BufferFolderRules.IsDifferentFolder(oldDir, currentDirectory) ||
                 !IsOurFolder(oldDir) || !SafeCacheLocation(oldDir)) continue;
-            if (onlyVolume is not null && !(DiskProbe.TryGetFreeSpace(oldDir, out _, out _, out string oldVolume)
+            if (onlyVolume is not null && !(ProbeFreeSpace(oldDir, out _, out _, out string oldVolume)
                 && string.Equals(oldVolume, onlyVolume, StringComparison.OrdinalIgnoreCase))) continue;
             if (!DiskProbe.TryCacheBytes(oldDir, out long oldBytes, allowMissing: true)) return false;
             if (oldBytes > long.MaxValue - bytes) return false;
@@ -2805,7 +2821,7 @@ public sealed class ReplayBufferService : IDisposable
                         if (DiskProbe.TryGetFreeSpace(_bufferDir, out long freeStalled, out string driveStalled)
                             && freeStalled < DiskPlan.CriticalBytes)
                         {
-                            await StopForFullDiskAsync(driveStalled).ConfigureAwait(false);
+                            await StopForFullDiskAsync(driveStalled, freeStalled).ConfigureAwait(false);
                             return;
                         }
                         var action = DecideStall(delivered, stalledFor);
@@ -2873,10 +2889,17 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>Stops the buffer for good (Enabled stays as the user set it) and says why.</summary>
-    private async Task StopForFullDiskAsync(string drive)
+    private async Task StopForFullDiskAsync(string drive, long freeBytes)
     {
         Logger.Warn($"Replay buffer: drive {drive} is almost full - stopping the buffer.");
         await StopAsync().ConfigureAwait(false);
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // Unless somebody started it again in between: then this is the new run's folder.
+            if (!IsRunning && !_wantedOn) DropDiskRing(new LimitCause(LookbackLimit.DriveFull, freeBytes, drive));
+        }
+        finally { _lifecycleLock.Release(); }
         BufferError?.Invoke(this, FullDiskMessage(drive));
     }
 
@@ -2891,36 +2914,144 @@ public sealed class ReplayBufferService : IDisposable
         return (long)Math.Ceiling(observed * ((double)seconds / segmentSeconds)) + SaveWriteMargin;
     }
 
+    /// <summary>
+    /// The disk ring against its two limits, every second: when the next segments would cross the size limit or the free-space
+    /// reserve, the lookback is shortened to what fits and the oldest segments go (<see cref="ShortenDiskRing"/>); with room
+    /// again for a while it grows back (<see cref="GrowDiskRing"/>). Only when not even the shortest length fits - or the
+    /// space cannot be measured any more - the buffer stops. Returns true when the run is over.
+    /// </summary>
     private async Task<bool> GuardDiskAsync(BufferEpoch epoch, CancellationToken token)
     {
         var rb = _settings.Current.ReplayBuffer;
-        bool measured = DiskProbe.TryGetFreeSpace(epoch.BufferDir, out long free, out _, out string volume);
+        bool measured = ProbeFreeSpace(epoch.BufferDir, out long free, out string drive, out string volume);
         measured = TryOwnedCacheBytes(epoch.BufferDir, out long occupied) && measured;
+        free -= ReservedOutputBytes(volume);
+        int seg = Math.Max(1, epoch.Ring.SegmentSeconds);
         if (measured)
         {
             Interlocked.Exchange(ref _diskRingBytes, occupied);
-            long allowance = DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied,
-                rb.MaxDiskMB, rb.MinimumFreeDiskMB);
-            if (allowance >= WriterHeadroom(Math.Max(1, epoch.Ring.SegmentSeconds))) return false;
+            long allowance = DiskPlan.WriteAllowance(free, occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
+            if (allowance >= WriterHeadroom(seg))
+            {
+                GrowDiskRing(epoch, free, drive, volume);
+                return false;
+            }
         }
 
         await _lifecycleLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
             if (token.IsCancellationRequested || !ReferenceEquals(epoch, _epoch) || !IsRunning) return true;
+            LimitCause? cause = null;
+            if (measured && TryReclaimableBytes(epoch.BufferDir, volume, out long own))
+            {
+                cause = DiskPlan.LimitOf(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB, drive);
+                if (ShortenDiskRing(seg, free, own, cause)) return false;
+            }
             CancelDebounce();
             _wantedOn = _autoRestartPending = _waitingForDisplay = false;
             await StopCoreAsync().ConfigureAwait(false);
             _storage = null;
             _storageKey = null;
-            BufferError?.Invoke(this, measured
-                ? L.T("Festplattenpuffer gestoppt: Cachelimit oder Speicherreserve erreicht.",
-                      "Disk buffer stopped: cache limit or free-space reserve reached.")
-                : L.T("Festplattenpuffer gestoppt: Speicherplatz unbekannt.",
-                      "Disk buffer stopped: space could not be measured."));
+            if (cause is not null) DropDiskRing(cause);
+            string shortest = DurationText.Format(DurationText.MinSeconds);
+            BufferError?.Invoke(this, cause switch
+            {
+                null => L.T("Festplattenpuffer gestoppt: Speicherplatz unbekannt.",
+                            "Disk buffer stopped: space could not be measured."),
+                { Reason: LookbackLimit.DiskLimit } => L.T(
+                    $"Buffer gestoppt: Das Festplatten-Limit von {DiskPlan.FormatBytes(cause.Bytes)} reicht nicht einmal für {shortest} Rückblick. Limit unter Video erhöhen und den Buffer wieder einschalten.",
+                    $"Buffer stopped: the disk limit of {DiskPlan.FormatBytes(cause.Bytes)} does not even hold {shortest} of lookback. Raise the limit under Video and turn the buffer back on."),
+                _ => L.T(
+                    $"Buffer gestoppt: Auf {drive} ist nicht einmal für {shortest} Rückblick Platz ({DiskPlan.FormatBytes(Math.Max(0, cause.Bytes))} frei, {DiskPlan.FormatBytes((long)rb.MinimumFreeDiskMB << 20)} bleiben laut Einstellung frei). Platz schaffen und den Buffer wieder einschalten.",
+                    $"Buffer stopped: {drive} has no room for even {shortest} of lookback ({DiskPlan.FormatBytes(Math.Max(0, cause.Bytes))} free, {DiskPlan.FormatBytes((long)rb.MinimumFreeDiskMB << 20)} stay free by your settings). Free some space and turn the buffer back on.")
+            });
             return true;
         }
         finally { _lifecycleLock.Release(); }
+    }
+
+    /// <summary>What one segment weighs on the disk: the estimate for the running source, corrected by what this run wrote.</summary>
+    private long PlannedSegmentBytes(int seg)
+        => DiskPlan.SegmentBytes(DiskPlan.EstimateSegmentBytes(seg, FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source)),
+            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == _generation, 12)), seg);
+
+    /// <summary>
+    /// Shortens the running disk ring to the longest offered length that fits and deletes what no longer belongs to it.
+    /// False = not even the shortest fits, the buffer has to stop. Assumes _lifecycleLock is held.
+    /// </summary>
+    private bool ShortenDiskRing(int seg, long free, long own, LimitCause cause)
+    {
+        // A clip that is being written holds the very segments that would have to go: shortening frees nothing until it is
+        // done, and doing it every second would end in a stop. The reserve covers these seconds; a drive that is really full
+        // cannot wait.
+        if (Volatile.Read(ref _saving) != 0 && free >= DiskPlan.LowSpaceBytes) return true;
+
+        var rb = _settings.Current.ReplayBuffer;
+        int current = EffectiveDurationSeconds;
+        int seconds = DiskPlan.LongestBelow(current, seg, PlannedSegmentBytes(seg),
+            DiskPlan.PlanningRoom(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB));
+        if (seconds == 0) return false;
+
+        _diskGrowth.Reset();
+        _diskCapSeconds = _lastAnnouncedCap = seconds;
+        _diskLimited = true;
+        _diskCause = cause;
+        ApplyRingLength();
+        PruneOldSegments();
+        Logger.Warn($"Disk buffer: {DiskPlan.FormatBytes(free)} free on {cause.Drive}, ring {DiskPlan.FormatBytes(own)} ({cause.Reason}) - " +
+                    $"lookback {DurationText.Format(current)} -> {DurationText.Format(seconds)}");
+        if (_diskCutAnnounced) return true;
+        _diskCutAnnounced = true;
+        BufferInfo?.Invoke(this, cause.Reason == LookbackLimit.DiskLimit
+            ? L.T($"Das Festplatten-Limit von {DiskPlan.FormatBytes(cause.Bytes)} ist erreicht: Der Buffer hält nur noch {DurationText.Format(seconds)} Rückblick.",
+                  $"The disk limit of {DiskPlan.FormatBytes(cause.Bytes)} is reached: the buffer keeps only {DurationText.Format(seconds)} of lookback.")
+            : L.T($"Auf {cause.Drive} wird der Platz knapp: Der Buffer hält nur noch {DurationText.Format(seconds)} Rückblick. Sobald wieder genug frei ist, wird der Rückblick von selbst länger.",
+                  $"{cause.Drive} is running out of space: the buffer keeps only {DurationText.Format(seconds)} of lookback. It grows again by itself once enough space is free."));
+        return true;
+    }
+
+    /// <summary>
+    /// The way back after <see cref="ShortenDiskRing"/> or a start on a tight drive: a minute with room for a longer lookback
+    /// (<see cref="GrowthWindow"/>) and the ring grows, up to the configured length. No restart, no footage lost.
+    /// </summary>
+    private void GrowDiskRing(BufferEpoch epoch, long free, string drive, string volume)
+    {
+        if (!_diskLimited || !TryReclaimableBytes(epoch.BufferDir, volume, out long own)) return;
+        var rb = _settings.Current.ReplayBuffer;
+        int seg = Math.Max(1, epoch.Ring.SegmentSeconds);
+        int seconds = _diskGrowth.Observe(Clock(), DiskPlan.GrowTo(EffectiveDurationSeconds, RingLookbackSeconds, seg,
+            PlannedSegmentBytes(seg), free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB));
+        if (_diskCause is { Reason: LookbackLimit.DriveFull } cause) _diskCause = cause with { Bytes = free };
+        // Not while a clip is written, and not next to a (re)start, which plans for itself; the next second is soon enough.
+        if (seconds == 0 || Volatile.Read(ref _saving) != 0 || !_lifecycleLock.Wait(0)) return;
+        try
+        {
+            if (!ReferenceEquals(epoch, _epoch) || !IsRunning) return;
+            _diskGrowth.Reset();
+            int current = EffectiveDurationSeconds;
+            _diskCapSeconds = seconds;
+            _diskLimited = seconds < RingLookbackSeconds;
+            _diskCause = _diskLimited ? DiskPlan.LimitOf(free, own, rb.MaxDiskMB, rb.MinimumFreeDiskMB, drive) : null;
+            _lastAnnouncedCap = _diskLimited ? seconds : -1;
+            ApplyRingLength();
+            Logger.Info($"Disk buffer: {DiskPlan.FormatBytes(free)} free on {drive} for {GrowthWindow.QuietTime.TotalSeconds:0} s - " +
+                        $"lookback {DurationText.Format(current)} -> {DurationText.Format(EffectiveDurationSeconds)}");
+        }
+        finally { _lifecycleLock.Release(); }
+    }
+
+    /// <summary>
+    /// After a stop for lack of space: the status says why, and the segments go at once - they are useless without a running
+    /// buffer and exactly the space that is missing. What a save still reads goes when it is done (<see cref="PruneAfterSave"/>).
+    /// Assumes _lifecycleLock is held.
+    /// </summary>
+    private void DropDiskRing(LimitCause cause)
+    {
+        _stopCause = cause;
+        _dropDiskRing = true;
+        PruneOldSegments();
+        Interlocked.Exchange(ref _diskRingBytes, 0);
     }
 
     /// <summary>
@@ -2952,6 +3083,12 @@ public sealed class ReplayBufferService : IDisposable
         {
             var files = new DirectoryInfo(directory).EnumerateFiles("seg_*.mp4")
                 .Where(fi => SegmentName.TryParse(fi.Name, out _, out _) && (fi.Attributes & FileAttributes.ReparsePoint) == 0).ToList();
+            if (_dropDiskRing)
+            {
+                foreach (var fi in files.Where(fi => _diskPins?.Contains(fi.FullName) != true))
+                    try { fi.Delete(); } catch { }
+                return;
+            }
             int currentGeneration = _generation;
             var open = files
                 .Select(fi => (File: fi, Parsed: SegmentName.TryParse(fi.Name, out int gen, out int index), Generation: gen, Index: index))

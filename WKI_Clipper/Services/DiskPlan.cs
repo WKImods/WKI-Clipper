@@ -111,14 +111,41 @@ public static class DiskPlan
         if (requiredConfigured + HeadroomBytes <= usableBytes)
             return new DiskDecision(configuredSeconds, false, false, requiredConfigured, usableBytes);
 
+        int shorter = LongestBelow(configuredSeconds, segmentSeconds, segmentBytes, usableBytes);
+        return new DiskDecision(shorter, shorter > 0, shorter == 0, requiredConfigured, usableBytes);
+    }
+
+    /// <summary>The longest offered length below <paramref name="seconds"/> that fits; 0 = none.</summary>
+    public static int LongestBelow(int seconds, int segmentSeconds, long segmentBytes, long usableBytes)
+    {
         for (int i = DurationText.Choices.Length - 1; i >= 0; i--)
         {
             int candidate = DurationText.Choices[i];
-            if (candidate >= configuredSeconds) continue;
-            if (RequiredBytes(candidate, segmentSeconds, segmentBytes) + HeadroomBytes <= usableBytes)
-                return new DiskDecision(candidate, true, false, requiredConfigured, usableBytes);
+            if (candidate < seconds && RequiredBytes(candidate, segmentSeconds, segmentBytes) + HeadroomBytes <= usableBytes)
+                return candidate;
         }
-        return new DiskDecision(0, false, true, requiredConfigured, usableBytes);
+        return 0;
+    }
+
+    /// <summary>
+    /// Free space above the reserve that must be left over before a shortened disk ring grows. Other programs move the free
+    /// space all the time; a ring grown right up to the reserve would be shortened by the next download chunk. The size limit
+    /// needs no such distance, nobody but the ring uses it.
+    /// </summary>
+    public const long GrowReserveBytes = 1L << 30;
+
+    /// <summary>
+    /// The longest length between <paramref name="currentSeconds"/> and <paramref name="configuredSeconds"/> a shortened ring
+    /// may grow to; 0 = none. When to act on it is up to <see cref="GrowthWindow"/>.
+    /// </summary>
+    internal static int GrowTo(int currentSeconds, int configuredSeconds, int segmentSeconds, long segmentBytes,
+        long freeBytes, long reclaimableBytes, int maxDiskMB, int minimumFreeDiskMB)
+    {
+        if (currentSeconds >= configuredSeconds) return 0;
+        long usable = Math.Min(PlanningRoom(freeBytes, reclaimableBytes, maxDiskMB, minimumFreeDiskMB),
+            PlanningRoom(freeBytes - GrowReserveBytes, reclaimableBytes, int.MaxValue, minimumFreeDiskMB));
+        int to = Decide(configuredSeconds, segmentSeconds, segmentBytes, usable).EffectiveSeconds;
+        return to > currentSeconds ? to : 0;
     }
 
     /// <summary>"6,5 GB" in the current culture; GB = 1024^3 (the Status page always counted like this).</summary>
@@ -132,6 +159,8 @@ public static class DiskPlan
         return (bytes / (1024.0 * 1024)).ToString("F0", c) + " MB";
     }
 }
+
+internal delegate bool FreeSpaceProbe(string folder, out long freeBytes, out string drive, out string volume);
 
 /// <summary>Free space of the drive a folder lives on. Network (UNC) and unknown drives report "unknown".</summary>
 public static class DiskProbe

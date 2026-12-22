@@ -157,9 +157,11 @@ disk (about 6–7 GB for 30 minutes at the default quality, up to ~25 GB at *Ver
 - **AV1 always uses the disk** — it cannot be buffered in RAM.
 - **Disk limits:** Settings → Video → Replay buffer lets you set the maximum disk cache and free-space
   reserve (8 GiB and 5 GiB by default). These apply to the volume of the configured buffer folder,
-  regardless of where WKI Clipper is installed. Low space or a small cache budget can shorten lookback
-  or stop disk buffering. Save operations check space before writing. RAM remains available and
-  can be preferable when avoiding steady disk writes matters.
+  regardless of where WKI Clipper is installed. Low space or a small cache budget shortens the
+  lookback, also while recording; once the space is back for a minute it grows again. Only when not
+  even 15 seconds fit does disk buffering stop, and it removes its segments. Save operations check
+  space before writing. RAM remains available and can be preferable when avoiding steady disk
+  writes matters.
 - **Low RAM or disk space:** when less than 10 % of the RAM (at least 1.5 GB, at most 3 GB) is
   free, the RAM lookback is shortened (oldest footage first) so the game keeps its memory. After
   a minute with enough free RAM it grows back to the length you set. *Automatic* picks the disk at
