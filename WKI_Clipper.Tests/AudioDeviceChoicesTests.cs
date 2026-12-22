@@ -28,6 +28,15 @@ public sealed class AudioDeviceChoicesTests
         Assert.Null(choices.MissingId);
     }
 
+    [Theory]
+    [InlineData("Headset", "Headset")]
+    [InlineData("{0.0.1.00000000}.{b}", "Headset")]
+    [InlineData("Studio Mic", null)]
+    [InlineData("default", null)]
+    [InlineData(null, null)]
+    public void The_saved_device_is_found_by_id_or_name_like_the_recording_does(string? saved, string? expected)
+        => Assert.Equal(expected, AudioDeviceChoices.Saved(Devices, saved)?.Name);
+
     [Fact]
     public void A_missing_device_is_listed_and_selected_and_keeps_its_saved_value()
     {

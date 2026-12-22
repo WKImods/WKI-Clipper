@@ -11,6 +11,10 @@ internal sealed record AudioDeviceChoiceList(IReadOnlyList<AudioDeviceInfo> Item
 /// <summary>The device picker of the Audio tab.</summary>
 internal static class AudioDeviceChoices
 {
+    /// <summary>The saved device by id or name, as the recording looks it up; null = the recording takes the Windows default.</summary>
+    internal static AudioDeviceInfo? Saved(IReadOnlyList<AudioDeviceInfo> devices, string? saved)
+        => devices.FirstOrDefault(d => d.Id == saved || d.Name == saved);
+
     /// <summary>
     /// A saved device that is not connected gets its own entry: the recording then uses the Windows default, so showing
     /// the first device of the list would name the wrong one. Its id stays the saved value, so nothing is rewritten.

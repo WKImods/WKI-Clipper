@@ -1125,8 +1125,7 @@ public partial class AudioSettingsView : UserControl
             WasapiCapture capture;
             if (isMic)
             {
-                var info = host.AudioDevices.ListMicrophones()
-                    .FirstOrDefault(d => d.Id == host.Settings.Current.Audio.MicDeviceId)
+                var info = AudioDeviceChoices.Saved(host.AudioDevices.ListMicrophones(), host.Settings.Current.Audio.MicDeviceId)
                     ?? host.AudioDevices.GetDefaultMicrophone();
                 if (info is null) { MessageBox.Show(L.T("Kein Mikrofon gefunden.", "No microphone found.")); return; }
                 device = enumerator.GetDevice(info.Id);
@@ -1134,8 +1133,7 @@ public partial class AudioSettingsView : UserControl
             }
             else
             {
-                var info = host.AudioDevices.ListRenderDevices()
-                    .FirstOrDefault(d => d.Id == host.Settings.Current.Audio.SystemDeviceId)
+                var info = AudioDeviceChoices.Saved(host.AudioDevices.ListRenderDevices(), host.Settings.Current.Audio.SystemDeviceId)
                     ?? host.AudioDevices.GetDefaultRenderDevice();
                 if (info is null) { MessageBox.Show(L.T("Kein Wiedergabegerät gefunden.", "No playback device found.")); return; }
                 device = enumerator.GetDevice(info.Id);
