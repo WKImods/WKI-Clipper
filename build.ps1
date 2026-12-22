@@ -29,6 +29,13 @@ if ($ExpectedFFmpegSha256 -and $ffHash -ne $ExpectedFFmpegSha256) { throw 'FFmpe
 $ffVersionOutput = & $ffmpeg -version
 $ffVersion = $ffVersionOutput | Select-Object -First 1
 if ($LASTEXITCODE -ne 0 -or -not $ffVersion) { throw 'Could not identify the FFmpeg binary.' }
+# The installer ships a GPL ffmpeg: never without its license. Checked before the publish so a bad path fails at once.
+$ffBin = Split-Path -Parent $ffmpeg
+$ffDistribution = Split-Path -Parent $ffBin
+$ffLicense = Join-Path $ffDistribution 'LICENSE'
+if ((Split-Path -Leaf $ffBin) -ne 'bin' -or -not (Test-Path -LiteralPath $ffLicense -PathType Leaf)) {
+    throw "FFmpeg LICENSE not found: looked for '$ffLicense' (expected layout: <distribution>\LICENSE next to <distribution>\bin\ffmpeg.exe, used ffmpeg: '$ffmpeg')."
+}
 
 $publishParent = Join-Path $root '.release-build\package'
 New-Item -ItemType Directory -Path $publishParent -Force | Out-Null
@@ -45,13 +52,9 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish 'WK
 $ffDest = Join-Path $publish 'Assets\ffmpeg'
 New-Item -ItemType Directory -Path $ffDest -Force | Out-Null
 Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $ffDest 'ffmpeg.exe') -Force
-$ffDistribution = Split-Path -Parent (Split-Path -Parent $ffmpeg)
-foreach ($notice in @('LICENSE', 'README.txt')) {
-    $source = Join-Path $ffDistribution $notice
-    if ((Split-Path -Leaf (Split-Path -Parent $ffmpeg)) -eq 'bin' -and (Test-Path -LiteralPath $source -PathType Leaf)) {
-        Copy-Item -LiteralPath $source -Destination $ffDest -Force
-    }
-}
+Copy-Item -LiteralPath $ffLicense -Destination $ffDest -Force
+$ffReadme = Join-Path $ffDistribution 'README.txt'
+if (Test-Path -LiteralPath $ffReadme -PathType Leaf) { Copy-Item -LiteralPath $ffReadme -Destination $ffDest -Force }
 
 & $iscc "/DAppVersion=$version" "/DPublishDir=$publish" (Join-Path $root 'installer.iss') /Q
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
