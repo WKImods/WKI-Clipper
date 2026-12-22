@@ -35,6 +35,7 @@ public partial class AudioSettingsView : UserControl
     // Both say the same: the Capture tab's coupling records the game's sound whatever is chosen here.
     private TextBlock? _sysCoupleNote;
     private TextBlock? _gameCoupleNote;
+    private TextBlock? _gameStatusText;
     private AppHost? _settingsHost;
     // Saved devices that are not connected: listed for display only, there is nothing to meter.
     private readonly HashSet<string> _missingDevices = new();
@@ -91,6 +92,9 @@ public partial class AudioSettingsView : UserControl
     private void ApplyCoupling(AppHost host)
     {
         var notice = CurrentNotice(host);
+        // "Only game audio" / "all sounds" would contradict the note: the coupling decides while a game is recorded.
+        if (_gameStatusText is not null)
+            _gameStatusText.Visibility = notice.Note is null ? Visibility.Visible : Visibility.Collapsed;
         foreach (var note in new[] { _sysCoupleNote, _gameCoupleNote })
         {
             if (note is null) continue;
@@ -470,6 +474,7 @@ public partial class AudioSettingsView : UserControl
             Margin = new Thickness(0, 4, 0, 0)
         };
         UpdateGameStatus(statusText, host);
+        _gameStatusText = statusText;
         pickerPanel.Children.Add(statusText);
 
         stack.Children.Add(pickerPanel);
