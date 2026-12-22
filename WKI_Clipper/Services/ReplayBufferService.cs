@@ -1069,12 +1069,11 @@ public sealed class ReplayBufferService : IDisposable
             return new DiskForecast(durationSeconds, required, 0, "", false,
                 new DiskDecision(0, false, true, required, 0));
 
-        // Our own segments in the folder are freed again when pruned - they count as usable.
-        if (!TryOwnedCacheBytes(dir, out long occupied, allowMissing: true))
+        // Our own segments on this volume are freed again when pruned - they count as usable.
+        if (!TryReclaimableBytes(dir, volume, out long occupied))
             return new DiskForecast(durationSeconds, required, free, drive, false, new DiskDecision(0, false, true, required, 0));
         var rb = _settings.Current.ReplayBuffer;
-        long usable = DiskPlan.HeadroomBytes +
-            DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
+        long usable = DiskPlan.PlanningRoom(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
         var decision = DiskPlan.Decide(durationSeconds, segSec, segBytes, usable);
         return new DiskForecast(durationSeconds, required, free, drive, true, decision,
             decision.Shortened || decision.CannotStart
@@ -1164,13 +1163,22 @@ public sealed class ReplayBufferService : IDisposable
            && (!BufferFolderRules.IsDifferentFolder(dir, SettingsService.ExpandPath(PathRules.DefaultBufferFolder))
                || _record.WasCreated(dir));
 
-    private bool TryOwnedCacheBytes(string currentDirectory, out long bytes, bool allowMissing = false)
+    /// <summary>
+    /// What our own segments hold on <paramref name="volume"/> - the buffer folder there and old folders still waiting to be
+    /// emptied. An old folder on another drive gives nothing back here.
+    /// </summary>
+    private bool TryReclaimableBytes(string currentDirectory, string volume, out long bytes)
+        => TryOwnedCacheBytes(currentDirectory, out bytes, allowMissing: true, onlyVolume: volume);
+
+    private bool TryOwnedCacheBytes(string currentDirectory, out long bytes, bool allowMissing = false, string? onlyVolume = null)
     {
         if (!DiskProbe.TryCacheBytes(currentDirectory, out bytes, allowMissing)) return false;
         foreach (var oldDir in _record.ReadPending())
         {
             if (!BufferFolderRules.IsDifferentFolder(oldDir, currentDirectory) ||
                 !IsOurFolder(oldDir) || !SafeCacheLocation(oldDir)) continue;
+            if (onlyVolume is not null && !(DiskProbe.TryGetFreeSpace(oldDir, out _, out _, out string oldVolume)
+                && string.Equals(oldVolume, onlyVolume, StringComparison.OrdinalIgnoreCase))) continue;
             if (!DiskProbe.TryCacheBytes(oldDir, out long oldBytes, allowMissing: true)) return false;
             if (oldBytes > long.MaxValue - bytes) return false;
             bytes += oldBytes;

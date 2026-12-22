@@ -36,6 +36,16 @@ public static class DiskPlan
             : new LimitCause(LookbackLimit.DriveFull, freeBytes, drive);
     }
 
+    /// <summary>
+    /// What a new run may plan with (<see cref="Decide"/>'s usable bytes, <see cref="HeadroomBytes"/> included): the smaller of
+    /// the size limit and the space above the reserve. <paramref name="reclaimableBytes"/> - our own segments on that volume -
+    /// are given back while the new ring fills, so they count as free and not against the limit. <see cref="WriteAllowance"/>
+    /// answers a different question, what may be written on top of them: planning with it charged a running ring for itself
+    /// and shortened it at every warm restart.
+    /// </summary>
+    internal static long PlanningRoom(long freeBytes, long reclaimableBytes, int maxDiskMB, int minimumFreeDiskMB)
+        => HeadroomBytes + Math.Max(0, Math.Min((long)maxDiskMB << 20, freeBytes + reclaimableBytes - ((long)minimumFreeDiskMB << 20)));
+
     internal static long OutputWriteAllowance(bool sameVolume, long cacheFree, long outputFree,
         int minimumFreeDiskMB, long writerHeadroom)
         => sameVolume
