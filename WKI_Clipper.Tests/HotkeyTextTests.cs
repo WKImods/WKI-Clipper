@@ -23,6 +23,15 @@ public sealed class HotkeyTextTests
     }
 
     [Fact]
+    public void The_crosshair_hint_names_the_bound_toggle_key()
+    {
+        var s = new AppSettings();
+        s.Hotkeys[HotkeyActions.ToggleCrosshair] = new HotkeyBinding { Key = 0x7B };
+
+        Assert.StartsWith("Ein-/Ausschalten: F12.", WKI_Clipper.Views.CrosshairView.HotkeyHintText(s));
+    }
+
+    [Fact]
     public void The_tray_entry_names_the_bound_overlay_key()
     {
         var s = new AppSettings();
