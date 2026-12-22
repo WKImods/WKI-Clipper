@@ -59,6 +59,14 @@ internal sealed class MediaPreviewWindow : Window
         window.Show();
     }
 
+    internal static bool ClosesWithBoard(bool galleryPinned, bool galleryVisible) => !(galleryPinned && galleryVisible);
+
+    /// <summary>A preview is owned by the gallery window, but hiding the owner would leave it over the game, playing on.</summary>
+    internal static void CloseAll()
+    {
+        foreach (var window in OpenWindows.Values.ToArray()) window.Close();
+    }
+
     private MediaPreviewWindow(AppHost host, MediaEntry entry, MediaPreviewService previews)
     {
         _entry = entry;
