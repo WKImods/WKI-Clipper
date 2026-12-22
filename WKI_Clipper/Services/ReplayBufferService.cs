@@ -2933,16 +2933,7 @@ public sealed class ReplayBufferService : IDisposable
         BufferError?.Invoke(this, FullDiskMessage(drive));
     }
 
-    // Account for the next poll and the five-second graceful FFmpeg stop.
-    private long WriterHeadroom(int segmentSeconds)
-    {
-        long bitRate = FFmpegCommandBuilder.EffectiveBitrate(_settings.Current, CurrentPlan?.Source);
-        long estimated = DiskPlan.EstimateSegmentBytes(segmentSeconds, bitRate);
-        long observed = DiskPlan.SegmentBytes(estimated,
-            DiskPlan.ObservedBytesPerSecond(RecentSamples(g => g.Generation == _generation, 12)), segmentSeconds);
-        int seconds = Math.Max(8, 2 * segmentSeconds);
-        return (long)Math.Ceiling(observed * ((double)seconds / segmentSeconds)) + SaveWriteMargin;
-    }
+    private long WriterHeadroom(int segmentSeconds) => DiskPlan.WriterHeadroom(segmentSeconds, PlannedSegmentBytes(segmentSeconds));
 
     /// <summary>
     /// The disk ring against its two limits, every second: when the next segments would cross the size limit or the free-space

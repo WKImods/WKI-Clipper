@@ -276,6 +276,69 @@ public sealed class DiskGuardTests : IDisposable
         Assert.False(_buffer.IsRunning);
     }
 
+    /// <summary>
+    /// Minutes of recording in seconds of test time, looked at right before each segment is complete: that is when the ring
+    /// weighs most, the open segment counts too. Prune and guard run as in the maintenance loop. Returns every length change.
+    /// </summary>
+    private async Task<List<int>> Record(int minutes, int seg, long bytesPerSegment)
+    {
+        var changes = new List<int>();
+        int length = _buffer.EffectiveDurationSeconds;
+        for (int step = 0; step < minutes * 60 / seg; step++)
+        {
+            using (var fs = File.Create(Seg(step))) fs.SetLength(bytesPerSegment);
+            var now = DateTime.UtcNow;
+            for (int i = 0; i <= step; i++)
+                if (File.Exists(Seg(i))) File.SetLastWriteTimeUtc(Seg(i), now.AddSeconds(i == step ? 0 : 1 - (step - i) * seg));
+            typeof(ReplayBufferService).GetMethod("PruneOldSegments", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_buffer, null);
+            if (await Guard(seg)) { changes.Add(0); return changes; }
+            if (_buffer.EffectiveDurationSeconds == length) continue;
+            changes.Add(length = _buffer.EffectiveDurationSeconds);
+        }
+        return changes;
+    }
+
+    /// <summary>
+    /// The plan and the guard must agree about the last megabytes: a length the plan just allows would otherwise be cut as
+    /// soon as the ring is full, grow back a minute later and be cut again - deleting footage forever.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 60, false)]
+    [InlineData(5, 300, false)]
+    [InlineData(5, 300, true)]
+    [InlineData(10, 60, false)]
+    [InlineData(10, 60, true)]
+    [InlineData(15, 60, false)]
+    [InlineData(30, 60, false)]
+    [InlineData(30, 300, false)]
+    [InlineData(30, 300, true)]
+    public async Task A_ring_filled_up_to_the_edge_of_the_plan_keeps_its_length(int seg, int length, bool reserveIsTheEdge)
+    {
+        if (_ffmpeg is null) return;
+        // The heaviest recording a plan allows for: 105 % of what is measured is what it plans with (see SegmentBytes).
+        long real = (long)(DiskPlan.EstimateSegmentBytes(seg, 2_000_000) / 1.05);
+        _settings.Current.ReplayBuffer.DurationSeconds = length;
+        _settings.Current.ReplayBuffer.SegmentDurationSeconds = seg;
+        RecordFiveMinutes();
+        foreach (var f in Directory.GetFiles(_bufferDir, "seg_*.mp4")) File.Delete(f);
+        Set("_diskCapSeconds", length);
+        Set("_runningRing", RingPlan.Create(length, seg));
+        Set("_epoch", Get<BufferEpoch>("_epoch") with { Ring = RingPlan.Create(length, seg) });
+
+        // The tightest edge at which the plan still allows the length, to the megabyte.
+        void Edge(long mb)
+        {
+            if (reserveIsTheEdge) SpaceAboveReserve(mb);
+            else _settings.Current.ReplayBuffer.MaxDiskMB = (int)mb;
+        }
+        long edge = 1;
+        for (Edge(edge); _buffer.Forecast(length).Decision.EffectiveSeconds < length; Edge(++edge)) { }
+
+        Assert.Empty(await Record(12, seg, real));
+        Assert.Equal(length, _buffer.EffectiveDurationSeconds);
+        Assert.Empty(_infos);
+    }
+
     [Fact]
     public void Growing_needs_a_gigabyte_above_the_reserve_but_no_distance_to_the_size_limit()
     {

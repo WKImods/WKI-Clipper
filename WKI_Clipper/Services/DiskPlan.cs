@@ -55,6 +55,7 @@ public static class DiskPlan
     public const long HeadroomBytes = 1L << 30;      // must stay free once the ring is full (pre-start rule)
     public const long LowSpaceBytes = 512L << 20;    // runtime guard trigger
     public const long CriticalBytes = 128L << 20;    // stop the buffer
+    public const long WriteMarginBytes = 4L << 20;   // container indexes and the odd heavier second
     public const double Overhead = 1.10;             // container + CBR overshoot
     public const int PruneLagSeconds = 30;           // watchdog interval
     public const int AudioBitsPerSec = 192_000, EstimatedAudioTracks = 2;
@@ -97,8 +98,27 @@ public static class DiskPlan
         return plan.PickCount + RingPlan.Reserve + 3 + (int)Math.Ceiling((double)PruneLagSeconds / seg);
     }
 
+    /// <summary>
+    /// What the disk guard wants free below the limits before the next segments are written: the seconds until its next look
+    /// and ffmpeg's graceful stop.
+    /// </summary>
+    public static long WriterHeadroom(int segmentSeconds, long segmentBytes)
+    {
+        int seg = Math.Max(1, segmentSeconds);
+        return (long)Math.Ceiling(Math.Max(0, segmentBytes) * ((double)Math.Max(8, 2 * seg) / seg)) + WriteMarginBytes;
+    }
+
+    /// <summary>
+    /// The room a lookback needs below the limits. The full ring (without the prune lag of <see cref="RingSegments"/>) and
+    /// <see cref="WriterHeadroom"/> always fit in: a length planned tighter than the guard allows would be cut as soon as the
+    /// ring is full, grow back a minute later and be cut again.
+    /// </summary>
     public static long RequiredBytes(int durationSeconds, int segmentSeconds, long segmentBytes)
-        => (long)RingSegments(durationSeconds, segmentSeconds) * Math.Max(0, segmentBytes);
+    {
+        long bytes = Math.Max(0, segmentBytes);
+        long fullRing = (RingPlan.Create(durationSeconds, segmentSeconds).PickCount + RingPlan.Reserve + 3) * bytes;
+        return Math.Max(RingSegments(durationSeconds, segmentSeconds) * bytes, fullRing + WriterHeadroom(segmentSeconds, bytes));
+    }
 
     /// <summary>
     /// The configured length when it fits (required + headroom does not exceed what is usable); otherwise the
