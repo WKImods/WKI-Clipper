@@ -43,6 +43,8 @@ public sealed class TwitchChatService : IDisposable
     public bool IsConnected => _connected;
     public bool IsEnabled => _cts is { IsCancellationRequested: false };
     public string Channel => _joinedChannel;
+    /// <summary>The channel of the last start, connected or still connecting; empty before the first.</summary>
+    public string TargetChannel { get; private set; } = "";
 
     /// <summary>True when Twitch did not answer the JOIN: the channel does not exist (anymore).</summary>
     public bool ChannelMissing { get { lock (_gate) return _joinWatch.Missing; } }
@@ -84,6 +86,7 @@ public sealed class TwitchChatService : IDisposable
         // and the mention highlight would re-check them against the new channel's name.
         if (!string.Equals(channel, _joinedChannel, StringComparison.OrdinalIgnoreCase))
             lock (_gate) _history.Clear();
+        TargetChannel = channel;
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _loop = Task.Run(() => RunAsync(channel, ct), ct);
