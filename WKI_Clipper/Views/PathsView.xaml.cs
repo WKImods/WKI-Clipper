@@ -22,11 +22,11 @@ public partial class PathsView : UserControl
             L.T("Hier landen alle gespeicherten Replays und manuellen Aufnahmen.",
                 "All saved replays and manual recordings end up here.")),
         (PathKind.Screenshots, L.T("Screenshots-Ordner", "Screenshots folder"),
-            L.T("Hier landen PNG-Screenshots vom aktiven Fenster.",
-                "PNG screenshots of the active window end up here.")),
+            L.T("Hier landen PNG-Screenshots vom aktiven Monitor.",
+                "PNG screenshots of the active monitor end up here.")),
         (PathKind.Buffer,      L.T("Buffer-Ordner (temporär)", "Buffer folder (temporary)"),
-            L.T("Live-Segmente des Replay-Buffers (bei 30 min Rückblick ca. 6–7 GB, „Sehr hoch“ bis ~25 GB) — am besten auf ein Laufwerk mit viel Platz. Beim Wechsel wird der alte Ordner geleert.",
-                "Live segments of the replay buffer (about 6–7 GB for a 30 min lookback, up to ~25 GB at “Very high”) — best on a drive with plenty of space. The old folder is emptied when you switch.")),
+            L.T("Live-Segmente des Replay-Buffers (bei 30 min Rückblick ca. 6–7 GB, „Sehr hoch“ bis ~25 GB) — am besten auf ein Laufwerk mit viel Platz. „Festplatten-Cache maximal“ unter Video begrenzt die Größe (Standard 8 GB); reicht das nicht, wird der Rückblick kürzer. Beim Wechsel wird der alte Ordner geleert.",
+                "Live segments of the replay buffer (about 6–7 GB for a 30 min lookback, up to ~25 GB at “Very high”) — best on a drive with plenty of space. “Maximum disk cache” under Video limits the size (8 GB by default); if that is not enough, the lookback gets shorter. The old folder is emptied when you switch.")),
     };
 
     // One entry per row: re-checks a row whose last edit was refused, because a change in
@@ -98,12 +98,8 @@ public partial class PathsView : UserControl
 
             try
             {
-                // Includes settings.json.bak: Load() would otherwise restore the old settings from it.
-                host.Settings.DeleteSettingsFiles();
-                MessageBox.Show(L.T("Settings gelöscht. App startet neu.", "Settings deleted. App is restarting."), "OK", MessageBoxButton.OK);
-                var exe = Process.GetCurrentProcess().MainModule?.FileName;
-                if (exe != null) Process.Start(exe);
-                Application.Current.Shutdown();
+                MessageBox.Show(L.T("Die Settings werden zurückgesetzt. App startet neu.", "Settings will be reset. App is restarting."), "OK", MessageBoxButton.OK);
+                ((App)Application.Current).ResetSettingsAndRestart();
             }
             catch (Exception ex) { Logger.Error("reset all failed", ex); }
         };

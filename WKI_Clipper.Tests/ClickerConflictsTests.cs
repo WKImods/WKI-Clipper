@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using WKI_Clipper.Models;
+using WKI_Clipper.Services;
 using WKI_Clipper.Services.AutoClicker;
 using Xunit;
 
@@ -211,7 +212,7 @@ public sealed class ClickerConflictsTests
 
         Assert.NotNull(c);
         Assert.False(c!.BlocksStart);
-        Assert.Contains("ToggleOverlay", c.Message);
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.ToggleOverlay)!, c.Message);
         Assert.True(ClickerConflicts.CanStart(ClickerConflicts.Evaluate(s)));
     }
 
@@ -248,7 +249,7 @@ public sealed class ClickerConflictsTests
         var loose = Settings(c => c.Hotkey = Hk(ClickerModifiers.Ctrl, 0x47));
         var found = Find(loose, ClickerConflictKind.HotkeyIsClipperHotkey);
         Assert.NotNull(found);
-        Assert.Contains("ToggleOverlay", found!.Message);
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.ToggleOverlay)!, found!.Message);
 
         Assert.Null(Find(Settings(c => { c.Hotkey = Hk(ClickerModifiers.Ctrl, 0x47); c.StrictModifiers = true; }), ClickerConflictKind.HotkeyIsClipperHotkey));
     }
@@ -439,7 +440,7 @@ public sealed class ClickerConflictsEnglishTests
         var all = ClickerConflicts.Evaluate(s);
 
         Assert.Contains(all, c => c.Kind == ClickerConflictKind.EmptyWhitelist && c.Message.StartsWith("The whitelist is on but empty"));
-        Assert.Contains(all, c => c.Kind == ClickerConflictKind.HotkeyIsClipperHotkey && c.Message.Contains("clipper action \"ToggleOverlay\""));
+        Assert.Contains(all, c => c.Kind == ClickerConflictKind.HotkeyIsClipperHotkey && c.Message.Contains("clipper action \"Open/close overlay\""));
     }
 
     [Fact]

@@ -7,6 +7,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Runtime.Versioning;
 using System.Windows;
+using WKI_Clipper.Models;
 using WKI_Clipper.Services;
 using WKI_Clipper.Views;
 using WinForms = System.Windows.Forms;
@@ -171,12 +172,20 @@ internal static class TrayHost
         }
     }
 
+    internal static string OpenOverlayText(AppSettings? settings)
+    {
+        string text = L.T("Overlay öffnen", "Open overlay");
+        return settings is null ? text : $"{text}  ({ClipActions.BindingHint(settings, HotkeyActions.ToggleOverlay)})";
+    }
+
     private static WinForms.ContextMenuStrip BuildContextMenu()
     {
         var cms = new WinForms.ContextMenuStrip();
 
-        var openItem = new WinForms.ToolStripMenuItem(L.T("Overlay öffnen  (Strg+Alt+G)", "Open overlay  (Ctrl+Alt+G)")) { Font = new Font(cms.Font, System.Drawing.FontStyle.Bold) };
+        var openItem = new WinForms.ToolStripMenuItem(OpenOverlayText(_host?.Settings.Current)) { Font = new Font(cms.Font, System.Drawing.FontStyle.Bold) };
         openItem.Click += (_, _) => ShowOverlay();
+        // The key can be rebound while the menu exists.
+        cms.Opening += (_, _) => openItem.Text = OpenOverlayText(_host?.Settings.Current);
         cms.Items.Add(openItem);
 
         cms.Items.Add(new WinForms.ToolStripSeparator());

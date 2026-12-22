@@ -89,16 +89,16 @@ public sealed class LoggerSetPathTests
             Assert.Matches(stamp + @"\[ERR \] " + tag + " error$", lines[2]);
             Assert.Matches(stamp + @"\[ERR \] " + tag + @" failure \| System\.InvalidOperationException: boom$", lines[3]);
 
-            File.WriteAllBytes(path, new byte[1_000_010]);
+            File.WriteAllBytes(path, new byte[Logger.MaxBytes + 10]);
             Logger.Rotate();
             Assert.True(File.Exists(path + ".old"));
-            Assert.Equal(1_000_010, new FileInfo(path + ".old").Length);
+            Assert.Equal(Logger.MaxBytes + 10, new FileInfo(path + ".old").Length);
             Assert.False(File.Exists(path));
 
-            File.WriteAllBytes(path, new byte[1_000_000]);   // at the cap, not over it: stays
+            File.WriteAllBytes(path, new byte[Logger.MaxBytes]);   // at the cap, not over it: stays
             Logger.Rotate();
             Assert.True(File.Exists(path));
-            Assert.Equal(1_000_010, new FileInfo(path + ".old").Length);
+            Assert.Equal(Logger.MaxBytes + 10, new FileInfo(path + ".old").Length);
         }
         finally
         {
@@ -107,5 +107,58 @@ public sealed class LoggerSetPathTests
         }
 
         Assert.Equal(previous, Logger.Path);
+    }
+
+    [Fact]
+    public void A_log_that_grows_past_the_cap_while_running_moves_to_old()
+        => OnOwnLog(path =>
+        {
+            File.WriteAllBytes(path, new byte[Logger.MaxBytes + 1]);
+
+            WriteLines(Logger.SizeCheckEvery);
+
+            Assert.True(File.Exists(path + ".old"), "no rotation without a restart");
+            Assert.True(new FileInfo(path).Length < Logger.MaxBytes);
+        });
+
+    [Fact]
+    public void A_log_that_cannot_be_moved_is_written_on_and_tried_again_only_at_the_next_check()
+        => OnOwnLog(path =>
+        {
+            File.WriteAllBytes(path, new byte[Logger.MaxBytes + 1]);
+            var marker = "held-" + Guid.NewGuid().ToString("N");
+
+            // Another program has the file open without allowing it to be renamed.
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                WriteLines(Logger.SizeCheckEvery);
+                Logger.Info(marker);
+                Assert.False(File.Exists(path + ".old"));
+                Assert.Contains(marker, LoggerTests.ReadShared(path));
+            }
+
+            Logger.Info("released");   // not one new attempt per line
+            Assert.False(File.Exists(path + ".old"));
+            WriteLines(Logger.SizeCheckEvery);
+            Assert.True(File.Exists(path + ".old"));
+        });
+
+    private static void WriteLines(int count)
+    {
+        for (int i = 0; i < count; i++) Logger.Info("filler");
+    }
+
+    /// <summary>Runs with the logger on a throwaway file in %TEMP%, never on a real log.</summary>
+    private static void OnOwnLog(Action<string> test)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "wki-clipperlog-" + Guid.NewGuid().ToString("N") + ".log");
+        var previous = Logger.Path;
+        Logger.SetPath(path);
+        try { test(path); }
+        finally
+        {
+            Logger.SetPath(previous);
+            TryDelete(path);
+        }
     }
 }

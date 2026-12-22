@@ -557,6 +557,124 @@ public sealed class ReplayBufferMonitorTests
         }
     }
 
+    // ---- a buffer folder that holds the user's own files ----
+
+    /// <summary>Names a user could have; several look exactly like the buffer's own files.</summary>
+    private static readonly string[] UserNames =
+    {
+        "seg_urlaub.mp4", "seg_0_00.mp4", "seg_1_01.mp4", "seg_7_99.mp4",
+        "_concat_list.txt", "_chapters.txt", "_gif_src.mp4", "_gif_list.txt", "holiday.mp4", "notes.txt",
+    };
+
+    private static List<string> UserFolder(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        return UserNames.Select(name =>
+        {
+            var path = Path.Combine(dir, name);
+            File.WriteAllText(path, "the user's " + name);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-30));   // older than any lookback
+            return path;
+        }).ToList();
+    }
+
+    private static void AssertUntouched(IEnumerable<string> files)
+        => Assert.All(files, path =>
+        {
+            Assert.True(File.Exists(path), "deleted: " + path);
+            Assert.Equal("the user's " + Path.GetFileName(path), File.ReadAllText(path));
+        });
+
+    private static List<string> OwnSegments(string dir, int generation, int count)
+        => Enumerable.Range(0, count).Select(i =>
+        {
+            var path = Path.Combine(dir, $"seg_{generation}_{i:00}.mp4");
+            File.WriteAllBytes(path, new byte[1024]);
+            return path;
+        }).ToList();
+
+    private static object? Private(ReplayBufferService buffer, string method, params object[] args)
+        => typeof(ReplayBufferService).GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(buffer, args);
+
+    private static FieldInfo PrivateField(string name)
+        => typeof(ReplayBufferService).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+    [Fact]
+    public async Task A_buffer_folder_with_the_users_files_keeps_every_one_of_them()
+    {
+        using var env = new BufferEnv(topology: TestDisplays.Topology(TestDisplays.Lg()));
+        var replay = env.Settings.Current.ReplayBuffer;
+        replay.DurationSeconds = 1800;
+        replay.SegmentDurationSeconds = 5;
+        replay.MinimumFreeDiskMB = 0;
+        var first = Path.Combine(env.Root, "videos");
+        var second = Path.Combine(env.Root, "projects");
+        var users = UserFolder(first).Concat(UserFolder(second)).ToList();
+        env.Settings.Current.Output.BufferFolder = first;
+        var cache = Path.Combine(first, "WKI_ReplayCache");
+
+        // start: the ring goes into a folder of its own
+        await env.Buffer.ToggleAsync();
+        Assert.Single(env.Starts);
+        Assert.True(Directory.Exists(cache));
+        AssertUntouched(users);
+
+        // stop, and a cold start that clears the last session
+        var leftovers = OwnSegments(cache, 0, 3);
+        await env.Buffer.StopAsync();
+        AssertUntouched(users);
+        await env.Buffer.ToggleAsync();
+        Assert.All(leftovers, path => Assert.False(File.Exists(path)));
+        AssertUntouched(users);
+
+        // the disk limit shortens the lookback and the prune trims the ring to it
+        replay.MaxDiskMB = 1000;   // 30 minutes need several times that
+        var generation = (int)PrivateField("_generation").GetValue(env.Buffer)!;
+        var ringFiles = OwnSegments(cache, generation, 90);   // far below the 360 of the configured 30 minutes
+        Assert.True((bool)Private(env.Buffer, "DecideDiskPlan", env.Starts.Last())!);
+        Assert.True((bool)PrivateField("_diskLimited").GetValue(env.Buffer)!, "the limit did not shorten the lookback");
+        PrivateField("_runningRing").SetValue(env.Buffer, Private(env.Buffer, "CurrentRingPlan"));
+        Private(env.Buffer, "PruneOldSegments");
+        Assert.Contains(ringFiles, path => !File.Exists(path));
+        AssertUntouched(users);
+
+        // the folder setting changes: the old ring is emptied in the background, the new folder is just as safe
+        var old = OwnSegments(cache, generation, 3);
+        env.Settings.Current.Output.BufferFolder = second;
+        await env.Buffer.StopAsync();
+        await env.Buffer.ToggleAsync();
+        await WaitUntil(() => !BufferFolderRules.HasOwnFiles(cache));
+        Assert.All(old, path => Assert.False(File.Exists(path)));
+        Assert.True(Directory.Exists(Path.Combine(second, "WKI_ReplayCache")));
+        AssertUntouched(users);
+
+        // and back again
+        var moved = OwnSegments(Path.Combine(second, "WKI_ReplayCache"), generation, 3);
+        env.Settings.Current.Output.BufferFolder = first;
+        await env.Buffer.StopAsync();
+        await env.Buffer.ToggleAsync();
+        await WaitUntil(() => moved.All(path => !File.Exists(path)));
+        await env.Buffer.StopAsync();
+        AssertUntouched(users);
+        Assert.Empty(env.Errors);
+    }
+
+    [Fact]
+    public async Task A_cache_subfolder_the_user_already_has_is_refused_and_left_alone()
+    {
+        using var env = new BufferEnv(topology: TestDisplays.Topology(TestDisplays.Lg()));
+        var folder = Path.Combine(env.Root, "videos");
+        var users = UserFolder(folder).Concat(UserFolder(Path.Combine(folder, "WKI_ReplayCache"))).ToList();
+        env.Settings.Current.Output.BufferFolder = folder;
+
+        await env.Buffer.ToggleAsync();
+        await env.Buffer.StopAsync();
+
+        Assert.Empty(env.Starts);
+        Assert.Single(env.Errors);
+        AssertUntouched(users);
+    }
+
     /// <summary>
     /// A buffer on temp folders and a test registry key, on a fake display topology (<see cref="Topo"/>, changeable; by
     /// default without any monitor, so a start stops at "no monitor"). A start that finds a monitor never runs ffmpeg: its
@@ -572,6 +690,9 @@ public sealed class ReplayBufferMonitorTests
         /// <summary>False = the lock screen or a UAC prompt has the input.</summary>
         public volatile bool DesktopAvailable = true;
         public ReplayBufferService Buffer { get; }
+        public SettingsService Settings { get; }
+        /// <summary>The throwaway folder everything of this run lives in.</summary>
+        public string Root => _dir;
         public ConcurrentQueue<string> Errors { get; } = new();
         public ConcurrentQueue<CaptureTargetResolver.CapturePlan> Starts { get; } = new();
 
@@ -580,7 +701,7 @@ public sealed class ReplayBufferMonitorTests
             Topo = topology ?? DisplayTopology.Empty("test: no displays");
             Directory.CreateDirectory(_dir);
             _root = Registry.CurrentUser.CreateSubKey(_rootPath);
-            var settings = new SettingsService(_dir);
+            var settings = Settings = new SettingsService(_dir);
             var o = settings.Current.Output;
             o.BufferFolder = Path.Combine(_dir, "buffer");
             o.ClipsFolder = Path.Combine(_dir, "clips");

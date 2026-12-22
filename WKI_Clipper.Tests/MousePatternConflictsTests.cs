@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using WKI_Clipper.Models;
+using WKI_Clipper.Services;
 using WKI_Clipper.Services.AutoClicker;
 using Xunit;
 
@@ -120,7 +121,7 @@ public sealed class MousePatternConflictsTests
     {
         var p = Pattern("Kreis", Hk(ClickerModifiers.Ctrl | ClickerModifiers.Alt, 0x47));   // ToggleOverlay
         var w = Assert.Single(Eval(Settings(p)));
-        Assert.Contains("ToggleOverlay", w.Message);
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.ToggleOverlay)!, w.Message);
         Assert.Contains("Beide Aktionen würden gleichzeitig ausgelöst", w.Message);
     }
 
@@ -192,7 +193,7 @@ public sealed class MousePatternConflictsTests
             Msg(c => c.MasterHotkey = Hk(ClickerModifiers.None, ClickerVk.Escape), ClickerConflictKind.MasterHasEscape));
         Assert.Equal("Der Hotkey nutzt das Mausrad: jedes Scrollen löst ihn aus. Eine Scroll-Bewegung zählt als ein Druck, gehalten solange du weiterscrollst.",
             Msg(c => c.Hotkey = Hk(ClickerModifiers.None, ClickerVk.WheelDown), ClickerConflictKind.HotkeyHasWheel));
-        Assert.Equal("Der Hotkey ist schon belegt: Clipper-Aktion \"ToggleOverlay\". Beide Aktionen würden gleichzeitig ausgelöst.",
+        Assert.Equal("Der Hotkey ist schon belegt: Clipper-Aktion \"Overlay öffnen/schließen\". Beide Aktionen würden gleichzeitig ausgelöst.",
             Msg(c => c.Hotkey = Hk(ClickerModifiers.Ctrl | ClickerModifiers.Alt, 0x47), ClickerConflictKind.HotkeyIsClipperHotkey));
     }
 }

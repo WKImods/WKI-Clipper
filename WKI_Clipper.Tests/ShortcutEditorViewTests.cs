@@ -191,7 +191,7 @@ public sealed class ShortcutEditorViewTests
 
         Assert.Null(r.before);                              // nothing bound
         Assert.False(r.f9);                                 // F9 belongs to "save replay"
-        Assert.Contains("SaveReplay", r.noticeAfterF9);     // and the user is told who has it
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.SaveReplay)!, r.noticeAfterF9);     // and the user is told who has it
         Assert.Equal(0, r.changedAfterF9);                  // a refused combination changes nothing
         Assert.True(r.free);
         Assert.Equal(0x31u, r.saved!.Key);

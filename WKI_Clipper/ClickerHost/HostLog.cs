@@ -4,7 +4,7 @@ using System.IO;
 namespace WKI_Clipper.ClickerHost;
 
 /// <summary>
-/// The helper process's own append-only log (<c>wki_clicker_host.log</c> next to the clipper's log). Size-capped like the main log:
+/// The helper process's own append-only log (<c>wki_clicker_host.log</c> next to the clipper's log). Size-capped:
 /// a file over 1 MB moves to <c>.old</c> when the host starts and again whenever it grows past the cap while running. Warnings and
 /// errors are also handed to <see cref="Forward"/> so the clipper's log gets them too.
 /// </summary>
