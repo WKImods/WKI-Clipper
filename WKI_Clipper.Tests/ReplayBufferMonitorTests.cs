@@ -198,6 +198,31 @@ public sealed class ReplayBufferMonitorTests
         Assert.Empty(env.Errors);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_full_buffer_drive_ends_the_disk_buffer_but_never_one_in_ram(bool ram)
+    {
+        using var env = new BufferEnv(topology: TestDisplays.Topology(TestDisplays.Lg()));
+        await env.Buffer.ToggleAsync();
+        using var store = new MemorySegmentStore(64L << 20);
+        PrivateField("_epoch").SetValue(env.Buffer, new BufferEpoch(RingPlan.Create(300, 5),
+            new SegmentIdentity("mon:x:1x1", "h264_amf|60|Native|0|dda|EncoderDefault"), 0, env.Root, ram ? store : null));
+        env.Buffer.ProbeFreeSpace = (string folder, out long free, out string drive, out string volume) =>
+        {
+            free = DiskPlan.CriticalBytes - 1;
+            drive = volume = "X:";
+            return true;
+        };
+
+        Assert.Equal(!ram, env.Buffer.DiskRingDriveFull(out _, out _));   // what the watchdog asks about a stalled ffmpeg
+        var action = env.Buffer.OnUnexpectedExit(1, ModeChangeStderr, generation: 0);
+
+        Assert.Equal(ram ? UnexpectedExitAction.AutoRestart : UnexpectedExitAction.FullDisk, action);
+        if (ram) Assert.Empty(env.Errors);
+        else Assert.Contains("X:", Assert.Single(env.Errors));
+    }
+
     [Fact]
     public async Task Restart_after_the_lock_screen_or_a_UAC_prompt_took_the_desktop_waits_until_it_is_back()
     {

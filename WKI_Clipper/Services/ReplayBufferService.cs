@@ -880,6 +880,19 @@ public sealed class ReplayBufferService : IDisposable
         => L.T($"Speicher auf {drive} fast voll — Buffer gestoppt, damit Windows nicht vollläuft. Platz schaffen und Buffer wieder einschalten (Strg+F10).",
                $"Drive {drive} is almost full — buffer stopped so Windows does not run out of space. Free some space and turn the buffer back on (Ctrl+F10).");
 
+    /// <summary>
+    /// Whether the drive under the disk ring is so full that this explains an ffmpeg that ended or hangs. Never for a ring in
+    /// RAM: it writes nothing there, so a restart helps and "drive full" would be the wrong advice. The epoch still is the
+    /// ended run's here - only the next start replaces it.
+    /// </summary>
+    internal bool DiskRingDriveFull(out long freeBytes, out string drive)
+    {
+        freeBytes = 0;
+        drive = "";
+        return _epoch?.Memory is null
+            && ProbeFreeSpace(_bufferDir, out freeBytes, out drive, out _) && freeBytes < DiskPlan.CriticalBytes;
+    }
+
     private void MarkGenerationStopped(int generation)
     {
         if (_generations.TryGetValue(generation, out var info) && info.StoppedUtc is null)
@@ -930,8 +943,7 @@ public sealed class ReplayBufferService : IDisposable
     {
         MarkGenerationStopped(generation);
         // A full drive is the one crash with an obvious cause the user can fix.
-        if (DiskProbe.TryGetFreeSpace(_bufferDir, out long freeNow, out string driveNow)
-            && freeNow < DiskPlan.CriticalBytes)
+        if (DiskRingDriveFull(out _, out string driveNow))
         {
             ForgetDeadRun(generation);
             BufferError?.Invoke(this, FullDiskMessage(driveNow));
@@ -2866,8 +2878,7 @@ public sealed class ReplayBufferService : IDisposable
                     if (IsStalled(out var stalledFor, out bool delivered))
                     {
                         // A full drive stalls ffmpeg too - restarting it in a loop would only make that worse.
-                        if (DiskProbe.TryGetFreeSpace(_bufferDir, out long freeStalled, out string driveStalled)
-                            && freeStalled < DiskPlan.CriticalBytes)
+                        if (DiskRingDriveFull(out long freeStalled, out string driveStalled))
                         {
                             await StopForFullDiskAsync(driveStalled, freeStalled).ConfigureAwait(false);
                             return;
