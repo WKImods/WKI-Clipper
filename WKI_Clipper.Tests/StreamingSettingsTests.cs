@@ -136,7 +136,8 @@ public sealed class StreamingSettingsTests
     {
         var s = WithTile(7, "OBS Replay", HotkeyModifier.Control, 0x52);
         Assert.Contains("OBS Replay", HotkeyService.DescribeAction(s, "StreamButton:7"));
-        Assert.Equal("SaveReplay", HotkeyService.DescribeAction(s, "SaveReplay"));  // unknown → passthrough
+        Assert.Contains(HotkeyNames.Of("SaveReplay")!, HotkeyService.DescribeAction(s, "SaveReplay"));
+        Assert.Equal("Whatever", HotkeyService.DescribeAction(s, "Whatever"));  // unknown → passthrough
     }
 
     [Fact]

@@ -22,11 +22,14 @@ public sealed class HotkeyService : IDisposable
     private readonly Dictionary<int, string> _idToAction = new();
     private int _nextId = 0x9000;
     private int _suspended;
+    private bool _changedWhileSuspended;
+    private List<HotkeyConflict> _conflicts = new();   // of the last registration
     private HotkeyFallback? _fallback;   // null: raw input is not available, WM_HOTKEY alone has to do
     private readonly HashSet<string> _fallbackPrograms = new(StringComparer.OrdinalIgnoreCase);   // already in the log
 
     public event EventHandler<string>? HotkeyPressed;
-    public event EventHandler<string>? HotkeyRegistrationFailed;
+    /// <summary>All hotkeys the last registration could not get, together. UI thread, posted.</summary>
+    public event EventHandler<IReadOnlyList<HotkeyConflict>>? HotkeyRegistrationFailed;
 
     public HotkeyService(SettingsService settings)
     {
@@ -93,7 +96,7 @@ public sealed class HotkeyService : IDisposable
         {
             if (action == excludeAction || b.Key == 0) continue;
             if (b.Key == candidate.Key && b.Modifiers == candidate.Modifiers)
-                return L.T($"Clipper-Aktion \"{action}\"", $"clipper action \"{action}\"");
+                return ActionLabel(HotkeyNames.Of(action) ?? action);
         }
         foreach (var btn in settings.Streaming.Buttons)
         {
@@ -112,7 +115,7 @@ public sealed class HotkeyService : IDisposable
 
     /// <summary>
     /// Turns an internal action id into something a user can recognize in a toast —
-    /// "StreamButton:2" becomes the tile's label.
+    /// "StreamButton:2" becomes the tile's label, "SaveReplay" the name on the hotkey page.
     /// </summary>
     public static string DescribeAction(AppSettings settings, string action)
     {
@@ -129,8 +132,10 @@ public sealed class HotkeyService : IDisposable
             if (entry != null)
                 return ShortcutLabel(entry);
         }
-        return action;
+        return HotkeyNames.Of(action) is { } name ? ActionLabel(name) : action;
     }
+
+    private static string ActionLabel(string name) => L.T($"Clipper-Aktion \"{name}\"", $"clipper action \"{name}\"");
 
     /// <summary>A shortcut-bar entry as a message names it - with the name the user sees on the bar and in the editor (the standard browser localized).</summary>
     private static string ShortcutLabel(ShortcutEntry entry)
@@ -151,14 +156,24 @@ public sealed class HotkeyService : IDisposable
     /// <summary>Ends one <see cref="Suspend"/>; the last one registers everything again.</summary>
     public void Resume()
     {
-        if (_suspended == 0) return;
-        if (--_suspended == 0) RegisterAll();
+        if (_suspended == 0 || --_suspended > 0) return;
+        Register(settingsChanged: _changedWhileSuspended);
+        _changedWhileSuspended = false;
     }
 
+    /// <summary>Registers what the settings say now; call it after changing a hotkey.</summary>
     public void RegisterAll()
     {
+        if (_suspended > 0) _changedWhileSuspended = true;   // takes effect at Resume
+        else Register(settingsChanged: true);
+    }
+
+    private void Register(bool settingsChanged)
+    {
         UnregisterAll();
-        if (_hwndSource is null || _suspended > 0) return;   // a settings change while suspended takes effect at Resume
+        if (_hwndSource is null) return;
+        var before = _conflicts;
+        _conflicts = new List<HotkeyConflict>();
 
         foreach (var (action, binding) in _settings.Current.Hotkeys)
             RegisterOne(action, binding);
@@ -174,6 +189,11 @@ public sealed class HotkeyService : IDisposable
         // Shortcut-bar entries with a hotkey ("App:<id>"): same mechanism again. Unbound entries (the default) register nothing.
         foreach (var (action, binding) in ShortcutHotkeys.Bindings(_settings.Current))
             RegisterOne(action, binding);
+
+        if (!HotkeyConflicts.IsNews(before, _conflicts, settingsChanged)) return;
+        var conflicts = _conflicts;
+        // Posted: the first registration runs before anyone could subscribe, and the conflicts at startup used to go unheard.
+        _hwndSource.Dispatcher.BeginInvoke(() => HotkeyRegistrationFailed?.Invoke(this, conflicts));
     }
 
     /// <summary>
@@ -200,7 +220,7 @@ public sealed class HotkeyService : IDisposable
         {
             int err = Marshal.GetLastWin32Error();
             Logger.Error($"Hotkey FAILED: {action} = {DescribeBinding(binding)} | Win32 error {err} ({(err == 1409 ? "ERROR_HOTKEY_ALREADY_REGISTERED" : "see Win32 docs")})");
-            HotkeyRegistrationFailed?.Invoke(this, action);
+            _conflicts.Add(new HotkeyConflict(action, binding.Modifiers, binding.Key));
         }
     }
 

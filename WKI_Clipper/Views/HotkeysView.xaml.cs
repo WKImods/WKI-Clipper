@@ -13,25 +13,6 @@ namespace WKI_Clipper.Views;
 
 public partial class HotkeysView : UserControl
 {
-    private static (string action, string label)[] Actions =>
-    new[]
-    {
-        (HotkeyActions.SaveReplay,      L.T("Letzte Sekunden speichern", "Save last seconds")),
-        (HotkeyActions.SaveReplayShort, L.T("Extra-Clip kurz", "Extra clip short")),
-        (HotkeyActions.SaveReplayMedium,L.T("Extra-Clip mittel", "Extra clip medium")),
-        (HotkeyActions.SaveReplayLong,  L.T("Extra-Clip lang", "Extra clip long")),
-        (HotkeyActions.Screenshot,      L.T("Screenshot vom aktiven Monitor", "Screenshot of the active monitor")),
-        (HotkeyActions.ToggleRecording, L.T("Recording Start/Stop", "Recording start/stop")),
-        (HotkeyActions.ToggleOverlay,   L.T("Overlay öffnen/schließen", "Open/close overlay")),
-        (HotkeyActions.ToggleBuffer,    L.T("Replay-Buffer pause/resume", "Replay buffer pause/resume")),
-        (HotkeyActions.ToggleCrosshair, L.T("Crosshair ein-/ausblenden", "Show/hide crosshair")),
-        (HotkeyActions.SaveGif,         L.T("Sofort-GIF speichern", "Save instant GIF")),
-        (HotkeyActions.SpotifyPlayPause, L.T("Spotify: Abspielen/Pause", "Spotify: play/pause")),
-        (HotkeyActions.SpotifyNext,      L.T("Spotify: Nächster Titel", "Spotify: next track")),
-        (HotkeyActions.SpotifyPrevious,  L.T("Spotify: Vorheriger Titel", "Spotify: previous track")),
-        (HotkeyActions.TogglePerfOverlay, L.T("Leistungs-Overlay ein/aus", "Performance overlay on/off")),
-    };
-
     public HotkeysView()
     {
         InitializeComponent();
@@ -53,12 +34,13 @@ public partial class HotkeysView : UserControl
         SubheadingText.Text = L.T("Klicke auf einen Button und drücke die Tastenkombi. Extra-Clips speichern höchstens den vorhandenen Rückblick und vergrößern den Buffer nicht.",
                                   "Click a button and press the key combo. Extra clips save at most the available lookback and never enlarge the buffer.");
 
-        foreach (var (action, label) in Actions)
+        var actions = HotkeyNames.All;
+        foreach (var (action, label) in actions)
         {
             RowsContainer.Children.Add(BuildRow(host, action, label));
         }
         BuildControllerSection(host);
-        Logger.Info($"HotkeysView built {Actions.Length} rows");
+        Logger.Info($"HotkeysView built {actions.Length} rows");
     }
 
     private FrameworkElement BuildRow(AppHost host, string action, string label)
@@ -218,7 +200,13 @@ public partial class HotkeysView : UserControl
             var clash = HotkeyService.FindCollision(host.Settings.Current, candidate, excludeAction: action);
             if (clash != null)
             {
-                btn.Content = L.T($"Belegt durch {clash}", $"Taken by {clash}");
+                // Wrapped: the owner's name is longer than the button is wide.
+                btn.Content = new TextBlock
+                {
+                    Text = L.T($"Belegt durch {clash}", $"Taken by {clash}"),
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center
+                };
                 btn.Background = defaultBg;
                 Cleanup();
                 e.Handled = true;
@@ -266,12 +254,7 @@ public partial class HotkeysView : UserControl
     private DispatcherTimer? _padMessageTimer;
     private DispatcherTimer? _padSaveTimer;
 
-    private static string ActionLabel(string action)
-    {
-        foreach (var (a, label) in Actions)
-            if (a == action) return label;
-        return action;
-    }
+    private static string ActionLabel(string action) => HotkeyNames.Of(action) ?? action;
 
     private void BuildControllerSection(AppHost host)
     {

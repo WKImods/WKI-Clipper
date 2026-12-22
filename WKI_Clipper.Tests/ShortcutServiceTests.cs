@@ -992,7 +992,7 @@ public sealed class ShortcutHotkeyTests
         var clash = HotkeyService.FindCollision(settings, f9, excludeShortcutId: "game.a");
 
         Assert.NotNull(clash);
-        Assert.Contains("SaveReplay", clash);   // F9 belongs to the clipper
+        Assert.Contains(HotkeyNames.Of(HotkeyActions.SaveReplay)!, clash);   // F9 belongs to the clipper
     }
 
     [Fact]
@@ -1035,7 +1035,7 @@ public sealed class ShortcutHotkeyTests
 
         Assert.Contains("Arma Reforger", HotkeyService.DescribeAction(settings, "App:game.a"));
         Assert.Equal("App:game.gone", HotkeyService.DescribeAction(settings, "App:game.gone"));   // unknown: the raw action, like any other
-        Assert.Equal("SaveReplay", HotkeyService.DescribeAction(settings, "SaveReplay"));
+        Assert.Contains(HotkeyNames.Of("SaveReplay")!, HotkeyService.DescribeAction(settings, "SaveReplay"));
     }
 
     [Fact]

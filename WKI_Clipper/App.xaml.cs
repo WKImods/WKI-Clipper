@@ -88,15 +88,9 @@ public partial class App : Application
             // refusals are identical. The service raises on its poll thread; the action runs on the UI thread.
             Host.Gamepad.ActionTriggered += action => Dispatcher.BeginInvoke(new Action(() => OnHotkeyPressed(Host.Gamepad, action)));
             Host.Gamepad.ApplySettings();
-            Host.Hotkeys.HotkeyRegistrationFailed += (_, action) =>
-            {
-                Logger.Error($"Hotkey registration failed for action: {action} (already taken by another app?)");
-                var actionName = HotkeyService.DescribeAction(Host.Settings.Current, action);
+            Host.Hotkeys.HotkeyRegistrationFailed += (_, conflicts) =>
                 ToastService.Show(Views.ToastKind.Warning, L.T("Hotkey-Konflikt", "Hotkey conflict"),
-                    L.T($"Hotkey für {actionName} konnte nicht registriert werden (schon belegt).",
-                        $"Could not register the hotkey for {actionName} (already taken)."),
-                    durationSeconds: 6.0);
-            };
+                    HotkeyConflicts.Describe(Host.Settings.Current, conflicts), durationSeconds: 6.0 + conflicts.Count);
 
             // Tray state + toast notifications
             Host.ReplayBuffer.BufferStateChanged += (_, running) =>
