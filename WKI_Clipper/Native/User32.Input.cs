@@ -4,7 +4,8 @@ using System.Runtime.InteropServices;
 namespace WKI_Clipper.Native;
 
 // Input injection, low-level hooks and the system queries of the AutoClicker helper process (ClickerHost). The main clipper
-// process never calls any of this (see XInput.cs: it deliberately injects no input).
+// process injects no input and sets no hook (see XInput.cs); all it uses from here is the passive raw keyboard input and the key
+// state behind its own hotkeys (HotkeyFallback).
 internal static partial class User32
 {
     // --- SendInput ---
@@ -88,6 +89,7 @@ internal static partial class User32
     // --- Key state, keyboard settings, window class ---
 
     public const int VK_CAPITAL = 0x14;
+    public const int VK_NUMLOCK = 0x90;
 
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
@@ -189,6 +191,10 @@ internal static partial class User32
     public const ushort RI_MOUSE_WHEEL = 0x0400;
     public const ushort RI_MOUSE_HWHEEL = 0x0800;
     public const ushort KEYBOARD_OVERRUN_MAKE_CODE = 0x00FF;
+    /// <summary>RAWKEYBOARD.Flags: the key went up (without it, down).</summary>
+    public const ushort RI_KEY_BREAK = 0x0001;
+    /// <summary>RAWKEYBOARD.Flags: the scan code has the E0 prefix (right Ctrl/Alt, the arrow block next to the numpad ...).</summary>
+    public const ushort RI_KEY_E0 = 0x0002;
 
     /// <summary>Explicit offsets: the union of ulButtons after usFlags is ULONG-aligned, so two bytes of padding sit in between.</summary>
     [StructLayout(LayoutKind.Explicit)]

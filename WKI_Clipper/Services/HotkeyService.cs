@@ -1,15 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
+using WKI_Clipper.ClickerHost;
 using WKI_Clipper.Models;
 using WKI_Clipper.Native;
 
 namespace WKI_Clipper.Services;
 
 /// <summary>
-/// Global Windows hotkey service. Owns a hidden HwndSource and processes WM_HOTKEY.
+/// Global Windows hotkey service. Owns a hidden HwndSource and processes WM_HOTKEY; where a game switches that off, the raw key
+/// records the same window receives step in (<see cref="HotkeyFallback"/>).
 /// </summary>
 public sealed class HotkeyService : IDisposable
 {
@@ -18,6 +22,8 @@ public sealed class HotkeyService : IDisposable
     private readonly Dictionary<int, string> _idToAction = new();
     private int _nextId = 0x9000;
     private int _suspended;
+    private HotkeyFallback? _fallback;   // null: raw input is not available, WM_HOTKEY alone has to do
+    private readonly HashSet<string> _fallbackPrograms = new(StringComparer.OrdinalIgnoreCase);   // already in the log
 
     public event EventHandler<string>? HotkeyPressed;
     public event EventHandler<string>? HotkeyRegistrationFailed;
@@ -42,8 +48,32 @@ public sealed class HotkeyService : IDisposable
         _hwndSource = new HwndSource(parameters);
         _hwndSource.AddHook(WndProc);
         Logger.Info($"HotkeyService HwndSource created. HWND=0x{_hwndSource.Handle.ToInt64():X}");
+        StartFallback(_hwndSource);
         RegisterAll();
     }
+
+    private void StartFallback(HwndSource window)
+    {
+        if (!RegisterKeyboard(User32.RIDEV_INPUTSINK, window.Handle))
+        {
+            Logger.Warn($"Raw keyboard input is not available (Win32 error {Marshal.GetLastWin32Error()}): hotkeys will not work in games that own the keyboard exclusively.");
+            return;
+        }
+        _fallback = new HotkeyFallback(OnFallbackHotkey,
+            vk => (User32.GetAsyncKeyState((int)vk) & 0x8000) != 0,
+            () => (User32.GetKeyState(User32.VK_NUMLOCK) & 1) != 0,
+            // Background: a WM_HOTKEY that is already queued has to be read before the wait is judged to be over.
+            run => window.Dispatcher.BeginInvoke(DispatcherPriority.Background, run));
+    }
+
+    private static bool RegisterKeyboard(uint flags, IntPtr target)
+        => User32.RegisterRawInputDevices(new[]
+        {
+            new User32.RAWINPUTDEVICE
+            {
+                usUsagePage = User32.HID_USAGE_PAGE_GENERIC, usUsage = User32.HID_USAGE_GENERIC_KEYBOARD, dwFlags = flags, hwndTarget = target
+            }
+        }, 1, (uint)Marshal.SizeOf<User32.RAWINPUTDEVICE>());
 
     /// <summary>Action prefix for stream-deck tile hotkeys: "StreamButton:{slot}".</summary>
     public const string StreamButtonPrefix = "StreamButton:";
@@ -163,6 +193,7 @@ public sealed class HotkeyService : IDisposable
         if (ok)
         {
             _idToAction[id] = action;
+            _fallback?.Add(action, binding.Modifiers, binding.Key, Environment.TickCount);
             Logger.Info($"Hotkey registered: {action} = {DescribeBinding(binding)} (id 0x{id:X})");
         }
         else
@@ -181,12 +212,14 @@ public sealed class HotkeyService : IDisposable
             User32.UnregisterHotKey(_hwndSource.Handle, id);
         }
         _idToAction.Clear();
+        _fallback?.Clear();
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == User32.WM_HOTKEY)
         {
+            _fallback?.OnHotkey((uint)(lParam.ToInt64() >> 16) & 0xFFFF, User32.GetMessageTime());   // the high word is the virtual key
             int id = wParam.ToInt32();
             if (_idToAction.TryGetValue(id, out var action))
             {
@@ -197,7 +230,46 @@ public sealed class HotkeyService : IDisposable
                 });
             }
         }
+        else if (msg == User32.WM_INPUT && _fallback is not null)
+        {
+            ReadKey(lParam, User32.GetMessageTime());   // not handled: DefWindowProc has to free the raw input
+        }
         return IntPtr.Zero;
+    }
+
+    private void ReadKey(IntPtr rawInput, int time)
+    {
+        uint headerSize = (uint)Marshal.SizeOf<User32.RAWINPUTHEADER>();
+        uint size = (uint)Marshal.SizeOf<User32.RAWINPUT>();
+        uint copied = User32.GetRawInputData(rawInput, User32.RID_INPUT, out var input, ref size, headerSize);
+        if (copied == uint.MaxValue || copied < headerSize || input.header.dwType != User32.RIM_TYPEKEYBOARD) return;
+
+        var key = input.data.keyboard;
+        if (!RawInputEvents.IsKeyboardEvent(key)) return;
+        _fallback?.OnKey(key.VKey, key.MakeCode, extended: (key.Flags & User32.RI_KEY_E0) != 0, up: (key.Flags & User32.RI_KEY_BREAK) != 0, time);
+    }
+
+    private void OnFallbackHotkey(string action)
+    {
+        var program = ForegroundProgram();
+        if (_fallbackPrograms.Add(program))
+            Logger.Info($"Hotkey {action} came from raw keyboard input: Windows reported no hotkey while {program} was in front (a game that owns the keyboard exclusively switches them off). Logged once per program.");
+        HotkeyPressed?.Invoke(this, action);
+    }
+
+    private static string ForegroundProgram()
+    {
+        try
+        {
+            User32.GetWindowThreadProcessId(User32.GetForegroundWindow(), out uint pid);
+            if (pid == 0) return "(no window)";
+            using var process = Process.GetProcessById((int)pid);
+            return process.ProcessName;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return "(unknown program)";
+        }
     }
 
     public static string DescribeBinding(HotkeyBinding b)
@@ -217,6 +289,12 @@ public sealed class HotkeyService : IDisposable
     public void Dispose()
     {
         UnregisterAll();
+        if (_fallback is not null)
+        {
+            RegisterKeyboard(User32.RIDEV_REMOVE, IntPtr.Zero);   // before the window goes, so nothing is addressed to a dead one
+            _fallback.Dispose();
+            _fallback = null;
+        }
         _hwndSource?.RemoveHook(WndProc);
         _hwndSource?.Dispose();
         _hwndSource = null;

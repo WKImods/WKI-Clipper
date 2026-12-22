@@ -37,6 +37,10 @@ All hotkeys are rebindable in Settings → Hotkeys (press-to-bind, with collisio
 actions use the replay history already available and never increase the buffer's capacity. The
 AutoClicker's own hotkeys are recorded in its tab.
 
+Some games take the keyboard for themselves and switch the hotkeys of all other programs off
+(Skyrim, for example). The clipper then recognises its own combinations from the raw key presses
+Windows still delivers; it compares them with your hotkeys and neither logs nor stores any key.
+
 ### Controller
 
 Hold a button combination on an Xbox controller to run the same action as the hotkey —
@@ -719,6 +723,8 @@ WKI_Clipper.exe (.NET 8 / WPF, tray)
 
 - **Legacy exclusive fullscreen** cannot be captured per window; the clipper falls back to
   the game's monitor. Borderless windowed works everywhere.
+- **Hotkeys in games run as administrator:** if such a game also takes the keyboard for itself,
+  Windows hides the key presses from normal programs. Start the clipper as administrator too.
 - **Anti-cheat:** nothing is injected into or read from the game process — only Windows'
   own capture APIs and, for FPS, Windows' own present log (a passive ETW session). Should
   be fine with BattlEye/EAC, but there is no guarantee.

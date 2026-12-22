@@ -69,6 +69,10 @@ internal static partial class User32
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
+    /// <summary>When the message being handled was created, in milliseconds of GetTickCount (wraps around).</summary>
+    [DllImport("user32.dll")]
+    public static extern int GetMessageTime();
+
     /// <summary>The dwExtraInfo of the input message being handled (the AutoClicker tags its injected input there).</summary>
     [DllImport("user32.dll")]
     public static extern IntPtr GetMessageExtraInfo();
