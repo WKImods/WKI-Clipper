@@ -36,6 +36,8 @@ public partial class AudioSettingsView : UserControl
     private TextBlock? _sysCoupleNote;
     private TextBlock? _gameCoupleNote;
     private AppHost? _settingsHost;
+    // Saved devices that are not connected: listed for display only, there is nothing to meter.
+    private readonly HashSet<string> _missingDevices = new();
 
     public AudioSettingsView()
     {
@@ -680,18 +682,23 @@ public partial class AudioSettingsView : UserControl
             valueLabel.Text = v + " ms";
             host.Settings.Current.Audio.OffsetMilliseconds = v;
         };
-        slider.LostMouseCapture += (_, _) =>
+        int applied = host.Settings.Current.Audio.OffsetMilliseconds;
+        void Apply()
         {
+            applied = host.Settings.Current.Audio.OffsetMilliseconds;
             host.Settings.Save();
             host.ReplayBuffer.RequestRestart();
-        };
+        }
+        slider.LostMouseCapture += (_, _) => Apply();
+        // The keyboard moves the slider without a mouse capture. Tabbing past it changes nothing and restarts nothing.
+        slider.PreviewKeyUp += (_, _) => { if (host.Settings.Current.Audio.OffsetMilliseconds != applied) Apply(); };
 
         stack.Children.Add(valueLabel);
         stack.Children.Add(slider);
 
         var resetBtn = new System.Windows.Controls.Button
         {
-            Content = L.T("Auf Standard (-150 ms) zurücksetzen", "Reset to default (-150 ms)"),
+            Content = L.T("-150 ms setzen", "Set -150 ms"),
             Padding = new Thickness(10, 6, 10, 6),
             HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
             Margin = new Thickness(0, 12, 0, 0)
@@ -700,8 +707,7 @@ public partial class AudioSettingsView : UserControl
         {
             slider.Value = -150;
             host.Settings.Current.Audio.OffsetMilliseconds = -150;
-            host.Settings.Save();
-            host.ReplayBuffer.RequestRestart();
+            Apply();
         };
         stack.Children.Add(resetBtn);
 
@@ -746,9 +752,9 @@ public partial class AudioSettingsView : UserControl
         if (host is null || _enumerator is null) return;
 
         // Resolve devices from current selection.
-        if (_micBox?.SelectedItem is AudioDeviceInfo m && (_micDevice == null || _micDevice.ID != m.Id))
+        if (_micBox?.SelectedItem is AudioDeviceInfo m && !_missingDevices.Contains(m.Id) && (_micDevice == null || _micDevice.ID != m.Id))
             _micDevice = ResolveDevice(_enumerator, DataFlow.Capture, m);
-        if (_sysBox?.SelectedItem is AudioDeviceInfo s && (_sysDevice == null || _sysDevice.ID != s.Id))
+        if (_sysBox?.SelectedItem is AudioDeviceInfo s && !_missingDevices.Contains(s.Id) && (_sysDevice == null || _sysDevice.ID != s.Id))
             _sysDevice = ResolveDevice(_enumerator, DataFlow.Render, s);
 
         TryUpdate(_micDevice, _micMeter, _micMeterText, _micEnable?.IsChecked ?? false);
@@ -842,7 +848,7 @@ public partial class AudioSettingsView : UserControl
 
         stack.Children.Add(header);
 
-        _micBox = BuildDeviceComboBox(host.AudioDevices.ListMicrophones().ToList(),
+        _micBox = BuildDeviceComboBox(host.AudioDevices.ListMicrophones(), AudioDeviceKind.Capture,
             host.Settings.Current.Audio.MicDeviceId);
         _micBox.SelectionChanged += (_, _) =>
         {
@@ -923,7 +929,7 @@ public partial class AudioSettingsView : UserControl
         _sysCoupleNote = MakeCoupleNote();
         stack.Children.Add(_sysCoupleNote);
 
-        _sysBox = BuildDeviceComboBox(host.AudioDevices.ListRenderDevices().ToList(),
+        _sysBox = BuildDeviceComboBox(host.AudioDevices.ListRenderDevices(), AudioDeviceKind.Render,
             host.Settings.Current.Audio.SystemDeviceId);
         _sysBox.SelectionChanged += (_, _) =>
         {
@@ -996,21 +1002,18 @@ public partial class AudioSettingsView : UserControl
         return $"{v:F2}×  ·  {(db >= 0 ? "+" : "")}{db:F1} dB";
     }
 
-    private static System.Windows.Controls.ComboBox BuildDeviceComboBox(
-        IReadOnlyList<AudioDeviceInfo> devices, string? selectedIdOrName)
+    private System.Windows.Controls.ComboBox BuildDeviceComboBox(
+        IReadOnlyList<AudioDeviceInfo> devices, AudioDeviceKind kind, string? selectedIdOrName)
     {
         var box = new System.Windows.Controls.ComboBox
         {
             MinWidth = 320,
             DisplayMemberPath = nameof(AudioDeviceInfo.Name)
         };
-        int select = 0;
-        for (int i = 0; i < devices.Count; i++)
-        {
-            box.Items.Add(devices[i]);
-            if (devices[i].Id == selectedIdOrName || devices[i].Name == selectedIdOrName) select = i;
-        }
-        if (devices.Count > 0) box.SelectedIndex = select;
+        var choices = AudioDeviceChoices.Build(devices, kind, selectedIdOrName);
+        if (choices.MissingId is { } missing) _missingDevices.Add(missing);
+        foreach (var device in choices.Items) box.Items.Add(device);
+        box.SelectedIndex = choices.Selected;
         return box;
     }
 
