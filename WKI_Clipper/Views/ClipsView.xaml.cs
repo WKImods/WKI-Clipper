@@ -84,8 +84,6 @@ public partial class ClipsView : UserControl
             RefreshBtn.Content = L.T("Aktualisieren", "Refresh");
             OpenClipsFolderBtn.Content = L.T("Clips-Ordner", "Clips folder");
             OpenShotsFolderBtn.Content = L.T("Screenshots-Ordner", "Screenshots folder");
-            EmptyHint.Text = L.T("Keine Dateien gefunden. Drück F9 für nen Clip oder F10 für nen Screenshot.",
-                                 "No files found. Press F9 for a clip or F10 for a screenshot.");
             SearchBox.ToolTip = L.T("Nach Dateiname oder Notiz suchen…", "Search by file name or note…");
             FavOnly.Content = L.T("★ Favoriten", "★ Favorites");
             BuildFilterButtons();
@@ -273,6 +271,14 @@ public partial class ClipsView : UserControl
         UpdateFilterButtonStates();
     }
 
+    internal static string EmptyText(Models.AppSettings settings)
+    {
+        string clip = ClipActions.BindingHint(settings, Models.HotkeyActions.SaveReplay);
+        string shot = ClipActions.BindingHint(settings, Models.HotkeyActions.Screenshot);
+        return L.T($"Keine Dateien gefunden. Taste für Clip: {clip} · für Screenshot: {shot}",
+                   $"No files found. Clip key: {clip} · screenshot key: {shot}");
+    }
+
     private void UpdateFilterButtonStates()
     {
         foreach (var kv in _filterButtons)
@@ -389,6 +395,8 @@ public partial class ClipsView : UserControl
         foreach (var row in rows) ItemsContainer.Children.Add(row.Card);
         ItemsScroll.ScrollToVerticalOffset(scrollOffset);
 
+        // Read on every render: the keys can be changed while the gallery exists.
+        if (rows.Length == 0 && App.Host is { } app) EmptyHint.Text = EmptyText(app.Settings.Current);
         EmptyHint.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         CountText.Text = rows.Length == 0 ? L.T("0 Treffer", "0 matches")
             : L.T($"{offset + 1}–{offset + rows.Length} von {_matches.Count}",
