@@ -60,8 +60,6 @@ public sealed class AudioPipeService : IDisposable
     private long _sysBytesIn;
     private long _micBytesIn;
     private long _bytesPumped;
-    /// <summary>Frames of wall-clock-paced silence injected while the sources were idle.</summary>
-    private long _silenceFrames;
 
     private long _lastStatsLog;
     private readonly string? _micDeviceName;
@@ -251,6 +249,7 @@ public sealed class AudioPipeService : IDisposable
 
             long lastTrimCheck = Clock.GetTimestamp();
             var clockJumps = new ClockJumpWatch(Clock);
+            var report = new AudioPipeReport();
 
             // Real-time anchor for the silence pacing below: how much audio the
             // stream SHOULD contain by now vs. how much we actually wrote.
@@ -282,26 +281,17 @@ public sealed class AudioPipeService : IDisposable
                     }
                     long owedFrames = AudioPacing.DeficitFrames(
                         Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
-                    TrimIfStale(sb, "sys", owedFrames - restFrames);   // the rest of a swapped source pays its part of the debt
-                    TrimIfStale(mb, "mic", owedFrames);
+                    TrimIfStale(sb, "sys", owedFrames - restFrames, report);   // the rest of a swapped source pays its part of the debt
+                    TrimIfStale(mb, "mic", owedFrames, report);
                 }
 
-                // Stats every 5 s — also at the top, so throughput keeps being
-                // reported (and the silence counter stays visible) while idle.
-                if (Clock.GetElapsedTime(_lastStatsLog).TotalSeconds >= 5)
+                // Also at the top, so it keeps being reported while idle.
+                var sinceStats = Clock.GetElapsedTime(_lastStatsLog);
+                if (sinceStats >= AudioPipeReport.Interval)
                 {
-                    var elapsed = Clock.GetElapsedTime(_lastStatsLog).TotalSeconds;
                     _lastStatsLog = Clock.GetTimestamp();
-                    long sysIn = Interlocked.Exchange(ref _sysBytesIn, 0);
-                    long micIn = Interlocked.Exchange(ref _micBytesIn, 0);
-                    long out_ = Interlocked.Exchange(ref _bytesPumped, 0);
-                    long silence = Interlocked.Exchange(ref _silenceFrames, 0);
-                    // "silence" > 0 means the render device was idle (nothing playing)
-                    // and we kept the stream alive ourselves — expected, not an error.
-                    string silencePart = silence > 0
-                        ? $"  ·  silence {silence * 1000.0 / TargetSampleRate / elapsed:F0} ms/s"
-                        : "";
-                    Logger.Info($"Audio throughput  ·  sys {sysIn / 1024 / elapsed:F1} KB/s  ·  mic {micIn / 1024 / elapsed:F1} KB/s  ·  out {out_ / 1024 / elapsed:F1} KB/s{silencePart}");
+                    Logger.Info(report.Line(sinceStats, Interlocked.Exchange(ref _sysBytesIn, 0),
+                        Interlocked.Exchange(ref _micBytesIn, 0), Interlocked.Exchange(ref _bytesPumped, 0)));
                 }
 
                 ISampleProvider? sysP, micP;
@@ -324,6 +314,7 @@ public sealed class AudioPipeService : IDisposable
                 // silence fallback below.
                 long deficitFrames = AudioPacing.DeficitFrames(
                     Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
+                report.Behind(deficitFrames);
 
                 if (micP != null)
                 {
@@ -374,7 +365,7 @@ public sealed class AudioPipeService : IDisposable
                         await _server.WriteAsync(byteBuf.AsMemory(0, silenceBytes), ct).ConfigureAwait(false);
                         framesWritten += silenceFrames;
                         Interlocked.Add(ref _bytesPumped, silenceBytes);
-                        Interlocked.Add(ref _silenceFrames, silenceFrames);
+                        report.Silence(silenceFrames);
                     }
                     else
                     {
@@ -421,7 +412,7 @@ public sealed class AudioPipeService : IDisposable
     /// <summary>A write failed because the reader (ffmpeg) closed the pipe ("Pipe is broken" and friends are IOExceptions).</summary>
     internal static bool IsReaderGone(Exception ex) => ex is IOException;
 
-    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag, long owedFrames)
+    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag, long owedFrames, AudioPipeReport report)
     {
         if (buf is null) return;
         var fmt = buf.WaveFormat;
@@ -434,7 +425,7 @@ public sealed class AudioPipeService : IDisposable
         // BufferedWaveProvider has no "drop oldest" — fake it by reading and discarding.
         var trash = new byte[staleFrames * fmt.BlockAlign];
         buf.Read(trash, 0, trash.Length);
-        Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {staleFrames * 1000 / fmt.SampleRate}ms");
+        if (report.Trimmed(tag, ms, staleFrames * 1000 / fmt.SampleRate) is { } line) Logger.Warn(line);
     }
 
     private ISampleProvider? _sysProvider;

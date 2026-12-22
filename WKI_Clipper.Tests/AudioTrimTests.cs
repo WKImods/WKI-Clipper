@@ -32,7 +32,7 @@ public sealed class AudioTrimTests
         {
             source.ClearBuffer();
             source.AddSamples(new byte[frames * format.BlockAlign], 0, frames * format.BlockAlign);
-            AudioPipeService.TrimIfStale(source, "sys", owedFrames: 0);
+            AudioPipeService.TrimIfStale(source, "sys", owedFrames: 0, new AudioPipeReport());
             Assert.True(source.BufferedBytes % format.BlockAlign == 0,
                 $"{frames} frames: {source.BufferedBytes % format.BlockAlign} bytes of a frame left over");
             if (source.BufferedBytes < frames * format.BlockAlign) cut++;
@@ -76,7 +76,7 @@ public sealed class AudioTrimTests
             Feed(rate / 20);
             Check("before");
             Feed(rate / 4 + random.Next(rate / 100));
-            AudioPipeService.TrimIfStale(source, "sys", owedFrames: 0);
+            AudioPipeService.TrimIfStale(source, "sys", owedFrames: 0, new AudioPipeReport());
             Check("right after the trim");
             Feed(rate / 4);
             Check("later");

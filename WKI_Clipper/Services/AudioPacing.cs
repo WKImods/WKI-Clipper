@@ -89,3 +89,48 @@ internal sealed class ClockJumpWatch
         return jump.Duration() > Threshold ? jump : null;
     }
 }
+
+/// <summary>
+/// What the writer tells the log: one line a minute, and the first trim of a run at once - at two trims a second the rest would
+/// push everything else out of the log. Used by the writer alone.
+/// </summary>
+internal sealed class AudioPipeReport
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromSeconds(60);
+
+    private bool _trimLogged;
+    private int _trims;
+    private long _trimmedMs;
+    private long _silenceFrames;
+    private long _behindFrames;
+
+    /// <summary>Silence written because the sources had nothing: expected while the render device is idle.</summary>
+    public void Silence(int frames) => _silenceFrames += frames;
+
+    /// <summary>What the stream owes right now; the line names the largest value. High while ffmpeg holds the audio back.</summary>
+    public void Behind(long owedFrames) => _behindFrames = Math.Max(_behindFrames, owedFrames);
+
+    /// <summary>Counts a trim; the line to log now, null when it only goes into the next summary.</summary>
+    public string? Trimmed(string source, double bufferedMs, long droppedMs)
+    {
+        _trims++;
+        _trimmedMs += droppedMs;
+        if (_trimLogged) return null;
+        _trimLogged = true;
+        return $"Audio drift trimmed: {source} buffer was {bufferedMs:F0} ms, dropped {droppedMs} ms";
+    }
+
+    /// <summary>The summary since the last call.</summary>
+    public string Line(TimeSpan elapsed, long sysBytes, long micBytes, long outBytes)
+    {
+        string Rate(long bytes) => $"{bytes / 1024.0 / elapsed.TotalSeconds:F1} KB/s";
+        const int framesPerMs = AudioPipeService.TargetSampleRate / 1000;
+        string line = $"Audio throughput  ·  sys {Rate(sysBytes)}  ·  mic {Rate(micBytes)}  ·  out {Rate(outBytes)}" +
+                      (_silenceFrames > 0 ? $"  ·  silence {_silenceFrames / framesPerMs / elapsed.TotalSeconds:F0} ms/s" : "") +
+                      $"  ·  max behind {_behindFrames / framesPerMs} ms" +
+                      (_trims > 0 ? $"  ·  trimmed {_trims}x, {_trimmedMs} ms" : "");
+        _trims = 0;
+        _trimmedMs = _silenceFrames = _behindFrames = 0;
+        return line;
+    }
+}
