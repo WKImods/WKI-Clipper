@@ -270,6 +270,17 @@ public sealed class Mp4IndexTests
         Assert.Equal(6 / 30.0 + 256 / Ts, index.VideoEndSeconds, 9);
     }
 
+    [Fact]
+    public void A_last_sample_that_lasts_past_the_last_picture_gives_the_end()
+    {
+        // The disk ring gives the last sample in decode order (B5) the time up to the next segment: here three pictures
+        // are missing after P6, the next segment starts at 9/30 s.
+        var b = BFrames();
+        b.Tracks[0].Stts = new[] { (6u, 512u), (1u, 4 * 512u) };
+
+        Assert.Equal(9 / 30.0, Must(b).VideoEndSeconds, 9);
+    }
+
     // ---- 8 / 9: keyframes and sizes ----
 
     [Fact]

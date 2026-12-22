@@ -14,7 +14,8 @@ namespace WKI_Clipper.Services;
 /// <param name="HasBFrames">Display order differs from decode order.</param>
 /// <param name="VideoBytes">Sum of the video sample sizes (stsz) — the exact video bitrate without ffprobe.</param>
 /// <param name="VideoEndSeconds">Where the last video frame ends on the <see cref="FileSeconds"/> axis: the last frame in
-/// display order plus its own stts duration. Unlike the movie duration (the longer one of video and audio) it ignores
+/// display order plus its own stts duration, or the end of the last sample in the file when that lies later (a segment of
+/// the disk ring whose next picture came late). Unlike the movie duration (the longer one of video and audio) it ignores
 /// an audio track that runs past the last frame; it is the point where the next file of a concat must start.</param>
 public sealed record Mp4VideoIndex(
     string Codec, int Width, int Height,
@@ -216,6 +217,10 @@ public static class Mp4Index
         // the last sample in decode order.
         int lastDecoded = order[n - 1];
         long lastTicks = lastDecoded + 1 < n ? video.Dts[lastDecoded + 1] - video.Dts[lastDecoded] : video.LastSampleDuration;
+        // The disk ring writes the time up to the next segment into the last sample it decodes (SegmentMuxerArgs); past the
+        // last picture on screen that is the real end. A plain file ends its last sample at or before that picture.
+        long untilNextSegment = cts[n - 1] + video.LastSampleDuration - cts[lastDecoded];
+        if (untilNextSegment > 0) lastTicks = untilNextSegment;
         double videoEnd = file[n - 1] + lastTicks / ts;
 
         int[] keyframes;

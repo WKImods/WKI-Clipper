@@ -142,7 +142,8 @@ function Get-VariantArgs([string]$variant, [string]$codec, [int]$fps, [int]$seg)
 
 # Mirrors FFmpegCommandBuilder.SegmentMuxerArgs.
 function Get-SegmentMuxerArgs([int]$seg, [int]$wrap, $delta) {
-    $s = '-f segment -segment_time {0} -segment_wrap {1} ' -f $seg, $wrap
+    $times = "-fps_mode vfr -bsf:v setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_PTS,PTS),NEXT_PTS-PTS,DURATION)' "
+    $s = '-f segment ' + $times + ('-segment_time {0} -segment_wrap {1} ' -f $seg, $wrap)
     if ($delta) { $s += '-segment_time_delta {0} ' -f $delta }
     return $s + '-reset_timestamps 1 -segment_format mp4 '
 }

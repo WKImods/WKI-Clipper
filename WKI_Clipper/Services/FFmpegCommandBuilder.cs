@@ -313,13 +313,24 @@ public static class FFmpegCommandBuilder
     /// </summary>
     internal const string SilentAudioInput = "-re -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000";
 
+    // -fps_mode vfr: the segment muxer makes ffmpeg default to a constant frame rate, i.e. every picture the capture missed
+    // is encoded again as a duplicate. With an encoder a little too slow for the set rate, the duplicates cost the time the
+    // next pictures needed: measured with 42 of 60 fps, the footage fell to 3-6 new pictures per second.
+    // setts: a missing picture right before a key frame would otherwise not be part of any segment - the file would end one
+    // frame after its last picture and the stitched clip would start the next segment too early, over the old sound. The
+    // last packet of a segment is followed by the picture that starts the next file, so it gets the time up to that picture
+    // as its duration (read by Mp4Index.VideoEndSeconds). pts and dts must be named: setts defaults both to the dts, which
+    // would undo the order of B-frames.
+    private const string KeepRealPictureTimes =
+        "-fps_mode vfr -bsf:v setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_PTS,PTS),NEXT_PTS-PTS,DURATION)' ";
+
     /// <summary>
     /// The segment-muxer part of the buffer command, trailing space included (the output path follows). The optional
     /// <c>-segment_time_delta</c> lets a keyframe slightly before the boundary (half a frame) still cut the segment.
     /// </summary>
     internal static string SegmentMuxerArgs(int segmentSeconds, int wrap, double? timeDelta)
     {
-        var sb = new StringBuilder("-f segment ");
+        var sb = new StringBuilder("-f segment ").Append(KeepRealPictureTimes);
         sb.Append("-segment_time ").Append(segmentSeconds).Append(' ');
         sb.Append("-segment_wrap ").Append(wrap).Append(' ');
         if (timeDelta is { } d)

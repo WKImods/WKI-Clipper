@@ -74,9 +74,9 @@ internal static class FfRun
     }
 
     /// <summary>Times at which sound starts after silence (beep onsets).</summary>
-    public static List<double> BeepOnsets(string ffmpeg, string file)
+    public static List<double> BeepOnsets(string ffmpeg, string file, int track = 0)
     {
-        var (_, err) = Run(ffmpeg, $"-hide_banner -i \"{file}\" -map 0:a:0 -af silencedetect=n=-30dB:d=0.005 -f null -", 300);
+        var (_, err) = Run(ffmpeg, $"-hide_banner -i \"{file}\" -map 0:a:{track} -af silencedetect=n=-30dB:d=0.005 -f null -", 300);
         return SilenceEnd.Matches(err).Select(m => double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
     }
 

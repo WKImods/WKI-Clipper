@@ -22,6 +22,10 @@ public sealed class LongClipCommandTests
         return s;
     }
 
+    // Only the captured pictures, each with its own time (0.21.1); the rest of the line is the one from before Phase 4.
+    private const string RealPictureTimes =
+        "-fps_mode vfr -bsf:v setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_PTS,PTS),NEXT_PTS-PTS,DURATION)' ";
+
     // The exact buffer command line before Phase 4. EncoderDefault must keep reproducing it byte for byte:
     // an unnoticed change here would alter what every user's encoder does.
     private const string BufferSnapshot =
@@ -33,7 +37,7 @@ public sealed class LongClipCommandTests
         "pad=2560:1440:(ow-iw)/2:(oh-ih)/2:black,setsar=1\" " +
         "-c:v h264_amf -quality balanced -rc cbr -b:v 25000000 " +
         "-c:a aac -b:a 192k " +
-        "-f segment -segment_time 5 -segment_wrap 12 -reset_timestamps 1 -segment_format mp4 " +
+        "-f segment " + RealPictureTimes + "-segment_time 5 -segment_wrap 12 -reset_timestamps 1 -segment_format mp4 " +
         "\"C:\\buf\\seg_0_%02d.mp4\"";
 
     [Fact]
@@ -46,12 +50,12 @@ public sealed class LongClipCommandTests
 
     [Fact]
     public void Segment_muxer_args_without_a_delta_are_the_old_ones()
-        => Assert.Equal("-f segment -segment_time 5 -segment_wrap 12 -reset_timestamps 1 -segment_format mp4 ",
+        => Assert.Equal("-f segment " + RealPictureTimes + "-segment_time 5 -segment_wrap 12 -reset_timestamps 1 -segment_format mp4 ",
             FFmpegCommandBuilder.SegmentMuxerArgs(5, 12, null));
 
     [Fact]
     public void Segment_muxer_args_with_a_delta_add_it_before_reset_timestamps()
-        => Assert.Equal("-f segment -segment_time 5 -segment_wrap 367 -segment_time_delta 0.008333 -reset_timestamps 1 -segment_format mp4 ",
+        => Assert.Equal("-f segment " + RealPictureTimes + "-segment_time 5 -segment_wrap 367 -segment_time_delta 0.008333 -reset_timestamps 1 -segment_format mp4 ",
             FFmpegCommandBuilder.SegmentMuxerArgs(5, 367, 0.5 / 60));
 
     [Fact]
