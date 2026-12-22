@@ -28,7 +28,11 @@ public readonly record struct PreflightInput(
     /// <summary>True when OBS records to a different volume than the clipper — then both are shown.</summary>
     bool ObsDiskSeparate = false,
     /// <summary>Live output health, null when not streaming or not yet measured.</summary>
-    StreamHealthReading? Health = null);
+    StreamHealthReading? Health = null,
+    /// <summary>The user's "save clip" key as shown in texts; null = not bound.</summary>
+    string? ClipKey = null,
+    /// <summary>The user's "buffer on/off" key; null = not bound.</summary>
+    string? BufferKey = null);
 
 /// <summary>
 /// Turns the current OBS + clipper state into a traffic-light checklist. Pure so every
@@ -84,8 +88,8 @@ public static class PreflightChecks
         list.Add(new CheckResult(L.T("Clipper-Replay-Buffer", "Clipper replay buffer"),
             s.ClipperBufferRunning ? CheckState.Ok : CheckState.Warn,
             s.ClipperBufferRunning
-                ? L.T("Läuft — F9 speichert.", "Running — F9 saves.")
-                : L.T("Aus — Strg+F10 schaltet ihn ein.", "Off — Ctrl+F10 turns it on.")));
+                ? L.T($"Läuft — Clip speichern: {s.ClipKey ?? "unbelegt"}.", $"Running — Save clip: {s.ClipKey ?? "unbound"}.")
+                : L.T($"Aus — Buffer ein/aus: {s.BufferKey ?? "unbelegt"}.", $"Off — Buffer on/off: {s.BufferKey ?? "unbound"}.")));
 
         // OBS usually records to a different drive than the clipper, so checking only
         // the clipper's folder can report plenty of space while OBS's drive is full.

@@ -40,7 +40,7 @@ public partial class App : Application
         DispatcherUnhandledException += (s, ex) =>
         {
             Logger.Error("Dispatcher unhandled exception", ex.Exception);
-            MessageBox.Show("Unhandled error: " + ex.Exception.Message
+            MessageBox.Show(L.T("Unerwarteter Fehler: ", "Unhandled error: ") + ex.Exception.Message
                 + "\n\nLog: " + Logger.Path, "WKI Clipper", MessageBoxButton.OK, MessageBoxImage.Error);
             ex.Handled = true;
         };
@@ -272,7 +272,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             Logger.Error("Startup failure", ex);
-            MessageBox.Show("Startup-Fehler: " + ex.Message + "\n\nSiehe Log:\n" + Logger.Path,
+            MessageBox.Show(L.T("Startup-Fehler: ", "Startup error: ") + ex.Message + L.T("\n\nSiehe Log:\n", "\n\nSee the log:\n") + Logger.Path,
                 "WKI Clipper", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
