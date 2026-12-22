@@ -208,7 +208,7 @@ public partial class VideoSettingsView : UserControl
         // Buffer rows
         var bufferEnabled = new System.Windows.Controls.CheckBox
         {
-            Content = L.T("Buffer aktiv (auto-Start beim App-Start)", "Buffer active (auto-start with the app)"),
+            Content = L.T("Replay-Buffer eingeschaltet", "Replay buffer switched on"),
             IsChecked = host.Settings.Current.ReplayBuffer.Enabled,
             Foreground = (Brush)FindResource("TextBrush"),
             Margin = new Thickness(0, 0, 0, 8)
