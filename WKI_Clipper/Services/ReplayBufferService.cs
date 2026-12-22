@@ -120,6 +120,8 @@ public sealed class ReplayBufferService : IDisposable
     private readonly GrowthWindow _diskGrowth = new();
     // One toast per session for a drive that fills up while recording.
     private bool _diskCutAnnounced;
+    // Why the buffer folder cannot take a disk ring, set at every start; null = it can. A RAM buffer runs without it.
+    private volatile string? _folderProblem;
     // The buffer had to stop for a full drive: none of its segments may stay behind (read by the prune, a start clears it).
     private volatile bool _dropDiskRing;
     // What the disk ring occupies at the running lookback (status line).
@@ -507,47 +509,55 @@ public sealed class ReplayBufferService : IDisposable
         _diskCutAnnounced = false;
     }
 
+    /// <summary>Finds the buffer folder and creates it if needed. Returns why it cannot be used, null when it can.</summary>
+    private string? PrepareBufferFolder()
+    {
+        lock (_diskFilesGate) _bufferDir = ResolveBufferDir(warn: true);
+        if (!SafeCacheLocation(_bufferDir))
+            return L.T("Unsicherer Pufferpfad. Bitte einen eigenen lokalen Ordner auswählen.",
+                       "Unsafe cache path. Please select a dedicated local folder.");
+        if (Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+        {
+            lock (_diskFilesGate) _bufferDir = Path.Combine(_bufferDir, "WKI_ReplayCache");
+            if (!SafeCacheLocation(_bufferDir) || Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+                return L.T("Der Cache-Unterordner ist bereits belegt. Bitte einen anderen Ordner auswählen.",
+                           "The cache subfolder is already in use. Please select another folder.");
+        }
+        // A folder this app creates is its own and may be hidden; a folder the user picked that already exists is not.
+        if (Directory.Exists(_bufferDir)) return null;
+        try
+        {
+            Directory.CreateDirectory(_bufferDir);
+            _record.AddCreated(_bufferDir);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warn($"ReplayBuffer: could not create cache folder '{_bufferDir}': {ex.Message}");
+            return L.T("Pufferordner konnte nicht angelegt werden. Prüfe Pfad und Schreibrechte.",
+                       "Could not create the cache folder. Check the path and write permissions.");
+        }
+    }
+
     // Assumes _lifecycleLock is held.
     private void StartCore(bool clearHistory)
     {
         bool wasWaiting = _waitingForDisplay;
         _waitingForDisplay = false;
-        lock (_diskFilesGate) _bufferDir = ResolveBufferDir(warn: true);
-        if (!SafeCacheLocation(_bufferDir))
+        _folderProblem = PrepareBufferFolder();
+        if (_folderProblem is { } problem)
         {
-            BufferError?.Invoke(this, L.T("Unsicherer Pufferpfad. Bitte einen eigenen lokalen Ordner auswählen.",
-                                         "Unsafe cache path. Please select a dedicated local folder."));
-            return;
-        }
-        if (Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
-        {
-            lock (_diskFilesGate) _bufferDir = Path.Combine(_bufferDir, "WKI_ReplayCache");
-            if (!SafeCacheLocation(_bufferDir) || Directory.Exists(_bufferDir) && !IsOurFolder(_bufferDir))
+            // Automatic decides below whether this run needs the folder at all.
+            if (_settings.Current.ReplayBuffer.StorageMode == BufferStorageMode.Disk || !MpegTs.SupportsCodec(_settings.Current.Video.Codec))
             {
-                BufferError?.Invoke(this, L.T("Der Cache-Unterordner ist bereits belegt. Bitte einen anderen Ordner auswählen.",
-                                             "The cache subfolder is already in use. Please select another folder."));
+                BufferError?.Invoke(this, problem);
                 return;
             }
-        }
-        // A folder this app creates is its own and may be hidden; a folder the user picked that already exists is not.
-        if (!Directory.Exists(_bufferDir))
-        {
-            try
-            {
-                Directory.CreateDirectory(_bufferDir);
-                _record.AddCreated(_bufferDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Logger.Warn($"ReplayBuffer: could not create cache folder '{_bufferDir}': {ex.Message}");
-                BufferError?.Invoke(this, L.T("Pufferordner konnte nicht angelegt werden. Prüfe Pfad und Schreibrechte.",
-                                             "Could not create the cache folder. Check the path and write permissions."));
-                return;
-            }
+            Logger.Warn($"ReplayBuffer: buffer folder '{_bufferDir}' is not usable, only the RAM is left - {problem}");
         }
 
         // A moved buffer folder: the new one starts fresh, the old one (gigabytes at 30 minutes) is emptied.
-        bool folderMoved = HandleBufferFolderChange();
+        bool folderMoved = _folderProblem is null && HandleBufferFolderChange();
 
         // Resolve the single capture plan (video monitor + audio route) FIRST, so
         // we can tell whether the capture target changed across a warm restart.
@@ -613,6 +623,11 @@ public sealed class ReplayBufferService : IDisposable
             _diskCapSeconds = 0;
             _diskLimited = false;
             _diskCause = null;
+        }
+        else if (_folderProblem is { } unusable)
+        {
+            BufferError?.Invoke(this, unusable);
+            return;
         }
         else if (!DecideDiskPlan(plan))
         {
@@ -742,7 +757,7 @@ public sealed class ReplayBufferService : IDisposable
             SegmentVisibility.ShowGeneration(_bufferDir, ownGeneration);
         }
         // Empty in RAM mode, the hidden ring in disk mode: nothing to look at in Explorer either way - if the folder is ours.
-        SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
+        if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
 
         _ffmpeg = new FFmpegService();
         if (!_ffmpeg.IsAvailable())
@@ -1253,7 +1268,8 @@ public sealed class ReplayBufferService : IDisposable
             || d.Reason == StorageReason.CodecUnsupported) return d;
         var forecast = Forecast(lookback);
         drive = forecast.Drive;
-        return BufferStoragePlanner.LongerOf(d, forecast.Known ? forecast.Decision.EffectiveSeconds : 0, Decide(BufferStorageMode.Memory));
+        int diskSeconds = _folderProblem is null && forecast.Known ? forecast.Decision.EffectiveSeconds : 0;
+        return BufferStoragePlanner.LongerOf(d, diskSeconds, Decide(BufferStorageMode.Memory));
 
         StorageDecision Decide(BufferStorageMode mode)
             => BufferStoragePlanner.Decide(mode, MpegTs.SupportsCodec(s.Video.Codec), lookback, Math.Max(1, rb.SegmentDurationSeconds),
@@ -1361,9 +1377,11 @@ public sealed class ReplayBufferService : IDisposable
                 {
                     _diskCutAnnounced = true;
                     string where = fullDrive.Length > 0 ? fullDrive : L.T("dem Pufferlaufwerk", "the buffer drive");
-                    BufferInfo?.Invoke(this, L.T(
-                        $"Auf {where} ist zu wenig Platz für {DurationText.Format(lookback)} Rückblick. Der Buffer nutzt deshalb den Arbeitsspeicher und hält {DurationText.Format(d.LookbackSeconds)}.",
-                        $"There is too little space on {where} for a {DurationText.Format(lookback)} lookback. The buffer uses the RAM instead and keeps {DurationText.Format(d.LookbackSeconds)}."));
+                    string why = _folderProblem ?? L.T($"Auf {where} ist zu wenig Platz für {DurationText.Format(lookback)} Rückblick.",
+                                                       $"There is too little space on {where} for a {DurationText.Format(lookback)} lookback.");
+                    BufferInfo?.Invoke(this, why + L.T(
+                        $" Der Buffer nutzt deshalb den Arbeitsspeicher und hält {DurationText.Format(d.LookbackSeconds)}.",
+                        $" The buffer uses the RAM instead and keeps {DurationText.Format(d.LookbackSeconds)}."));
                 }
             }
             else if (d.Shortened && !_lowMemoryAnnounced)
@@ -2877,7 +2895,7 @@ public sealed class ReplayBufferService : IDisposable
 
                     PruneOldSegments();
                     // Something of the user's appeared in our hidden folder: it becomes visible again.
-                    SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
+                    if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
 
                     // The RAM ring has a hard budget and no files; its free-RAM guard runs in the maintenance loop.
                     if (_epoch?.Memory is not null) continue;
@@ -3195,7 +3213,7 @@ public sealed class ReplayBufferService : IDisposable
         var output = _settings.Current.Output;
         return PathRules.BufferFolderProblem(dir, PathRules.InstallDirectory) == FolderProblem.None
             && !PathRules.IsUnsafeBufferFolder(dir, output.ClipsFolder, output.ScreenshotsFolder)
-            && DiskProbe.NoReparseAncestors(dir);
+            && DiskProbe.IsNoLink(dir);
     }
 
     private int ClearBufferDir(string dir) => IsOurFolder(dir) && SafeCacheLocation(dir)

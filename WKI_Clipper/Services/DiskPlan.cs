@@ -226,15 +226,16 @@ public static class DiskProbe
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool GetDiskFreeSpaceEx(string directory, out long available, out long total, out long free);
 
-    internal static bool NoReparseAncestors(string dir)
+    /// <summary>
+    /// The folder is not a link to somewhere else (true when it does not exist yet). Only the folder itself: the buffer deletes
+    /// nothing but its own files directly in it, and a moved AppData or Documents above it is a normal Windows setup.
+    /// </summary>
+    internal static bool IsNoLink(string dir)
     {
         try
         {
-            for (var folder = new DirectoryInfo(dir); folder != null; folder = folder.Parent)
-            {
-                if (folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) != 0) return false;
-            }
-            return true;
+            var folder = new DirectoryInfo(dir);
+            return !folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) == 0;
         }
         catch { return false; }
     }
@@ -245,7 +246,7 @@ public static class DiskProbe
         try
         {
             var directory = new DirectoryInfo(dir);
-            if (!NoReparseAncestors(dir)) return false;
+            if (!IsNoLink(dir)) return false;
             foreach (var file in directory.EnumerateFiles())
             {
                 if (!BufferFolderRules.IsOwnBufferFile(file.Name)) continue;
