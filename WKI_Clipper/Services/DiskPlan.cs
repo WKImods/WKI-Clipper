@@ -10,8 +10,9 @@ namespace WKI_Clipper.Services;
 public sealed record DiskDecision(int EffectiveSeconds, bool Shortened, bool CannotStart, long RequiredBytes, long UsableBytes);
 
 /// <summary>What a given lookback would cost on the buffer drive (settings hint, pre-start check).</summary>
+/// <param name="Limit">What a shortened or refused length fails on; null when it fits or nothing is known.</param>
 public sealed record DiskForecast(int DurationSeconds, long RequiredBytes, long FreeBytes, string Drive,
-                                  bool Known, DiskDecision Decision);
+                                  bool Known, DiskDecision Decision, LimitCause? Limit = null);
 
 /// <summary>
 /// Disk arithmetic for the replay ring. A 30-minute buffer is ~6.5 GB at the default quality and ~25 GB at
@@ -22,6 +23,18 @@ public static class DiskPlan
 {
     public static long WriteAllowance(long freeBytes, long cacheBytes, int maxDiskMB, int minimumFreeDiskMB)
         => Math.Max(0, Math.Min(((long)maxDiskMB << 20) - cacheBytes, freeBytes - ((long)minimumFreeDiskMB << 20)));
+
+    /// <summary>
+    /// Which of the two disk rules leaves less room for the ring: the size limit or the space that must stay free
+    /// (<paramref name="cacheBytes"/> = our own segments, they are freed again).
+    /// </summary>
+    internal static LimitCause LimitOf(long freeBytes, long cacheBytes, int maxDiskMB, int minimumFreeDiskMB, string drive)
+    {
+        long limit = (long)maxDiskMB << 20;
+        return limit <= freeBytes + cacheBytes - ((long)minimumFreeDiskMB << 20)
+            ? new LimitCause(LookbackLimit.DiskLimit, limit, drive)
+            : new LimitCause(LookbackLimit.DriveFull, freeBytes, drive);
+    }
 
     internal static long OutputWriteAllowance(bool sameVolume, long cacheFree, long outputFree,
         int minimumFreeDiskMB, long writerHeadroom)

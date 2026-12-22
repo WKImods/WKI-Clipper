@@ -113,6 +113,9 @@ public sealed class ReplayBufferService : IDisposable
     // the low-space guard; min'ed with the configured length in EffectiveDurationSeconds.
     private volatile int _diskCapSeconds;
     private volatile bool _diskLimited;
+    // Why the disk ring is shorter than configured, and why the buffer had to stop when not even the shortest length fits.
+    private volatile LimitCause? _diskCause;
+    private volatile LimitCause? _stopCause;
     private int _lastAnnouncedCap = -1;
     // What the disk ring occupies at the running lookback (status line).
     private long _diskRingBytes;
@@ -138,6 +141,7 @@ public sealed class ReplayBufferService : IDisposable
     private string? _storageKey;
     private volatile int _memoryCapSeconds;
     private volatile bool _memoryLimited;
+    private volatile LimitCause? _memoryCause;
     private bool _lowMemoryAnnounced;
     private bool _recentLowMemoryAnnounced;
     private bool _tempSweepDone;
@@ -308,6 +312,13 @@ public sealed class ReplayBufferService : IDisposable
     /// <summary>True while the lookback runs shorter than configured because the buffer drive is too small.</summary>
     public bool DiskLimited => _diskLimited;
 
+    /// <summary>
+    /// Configured, possible and recorded lookback with the reason for a shortening, for the pages that show it. Counts the
+    /// ring (<see cref="AvailableSeconds"/>), so read it once per refresh.
+    /// </summary>
+    public BufferStatus Status => BufferStatus.From(IsRunning, RingLookbackSeconds, AvailableSeconds(),
+        _memoryCapSeconds, _memoryCause, _diskCapSeconds, _diskCause, _stopCause);
+
     /// <summary>Cold start: clears the buffer directory and starts a fresh generation.</summary>
     public void Start() => _ = StartInternalAsync(clearHistory: true);
 
@@ -465,6 +476,7 @@ public sealed class ReplayBufferService : IDisposable
         _storageKey = null;
         _memoryCapSeconds = 0;
         _memoryLimited = false;
+        _memoryCause = null;
         _lowMemoryAnnounced = false;
         // A start of its own is a new episode: its first start without a picture gets the toast again, a sleeping monitor its notice.
         _noPictureStreak = 0;
@@ -567,12 +579,14 @@ public sealed class ReplayBufferService : IDisposable
         DisposeMemoryFeed();
 
         // RAM or disk for this run, then: does the lookback fit there? Decided before anything is started.
+        _stopCause = null;
         var storage = DecideStorage(clearHistory);
         bool memoryMode = storage.Kind == BufferStorageKind.Memory && _memory is not null;
         if (memoryMode)
         {
             _diskCapSeconds = 0;
             _diskLimited = false;
+            _diskCause = null;
         }
         else if (!DecideDiskPlan(plan)) return;
 
@@ -1056,8 +1070,10 @@ public sealed class ReplayBufferService : IDisposable
         var rb = _settings.Current.ReplayBuffer;
         long usable = DiskPlan.HeadroomBytes +
             DiskPlan.WriteAllowance(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB);
-        return new DiskForecast(durationSeconds, required, free, drive, true,
-            DiskPlan.Decide(durationSeconds, segSec, segBytes, usable));
+        var decision = DiskPlan.Decide(durationSeconds, segSec, segBytes, usable);
+        return new DiskForecast(durationSeconds, required, free, drive, true, decision,
+            decision.Shortened || decision.CannotStart
+                ? DiskPlan.LimitOf(free - ReservedOutputBytes(volume), occupied, rb.MaxDiskMB, rb.MinimumFreeDiskMB, drive) : null);
     }
 
     /// <summary>
@@ -1108,6 +1124,8 @@ public sealed class ReplayBufferService : IDisposable
         {
             _diskCapSeconds = 0;
             _diskLimited = false;
+            _diskCause = null;
+            _stopCause = f.Limit;
             Logger.Warn($"ReplayBuffer: not starting - {DiskPlan.FormatBytes(f.FreeBytes)} free on {f.Drive}, even {DurationText.Format(DurationText.MinSeconds)} needs more");
             BufferError?.Invoke(this, L.T(
                 $"Cachelimit oder freie Speicherreserve auf {f.Drive} reicht für den Festplattenpuffer nicht.",
@@ -1117,6 +1135,7 @@ public sealed class ReplayBufferService : IDisposable
 
         _diskCapSeconds = d.EffectiveSeconds;
         _diskLimited = d.Shortened;
+        _diskCause = f.Limit;
         if (d.Shortened)
         {
             if (d.EffectiveSeconds != _lastAnnouncedCap)
@@ -1267,6 +1286,10 @@ public sealed class ReplayBufferService : IDisposable
             else _memory.SetBudget(d.BudgetBytes);
             _memoryCapSeconds = d.Shortened ? d.LookbackSeconds : 0;
             _memoryLimited = d.Shortened;
+            // Only a RAM ring that is short of free RAM says LowMemory; every other shortening is the limit of the settings.
+            _memoryCause = !d.Shortened ? null
+                : d.Reason == StorageReason.LowMemory ? new LimitCause(LookbackLimit.LowRam, ram?.AvailableBytes ?? 0)
+                : new LimitCause(LookbackLimit.RamLimit, budget);
             _memoryCutUtc = DateTime.MinValue;
             _memoryCutGen2 = -1;
             if (d.Shortened && !_lowMemoryAnnounced)
@@ -1297,6 +1320,7 @@ public sealed class ReplayBufferService : IDisposable
         _memory = null;
         _memoryCapSeconds = 0;
         _memoryLimited = false;
+        _memoryCause = null;
         if (mem is null) return;
         bool held = mem.BytesInUse > 0;
         mem.Dispose();
@@ -1365,6 +1389,7 @@ public sealed class ReplayBufferService : IDisposable
             _wantedOn = false;
             _autoRestartPending = false;
             _waitingForDisplay = false;
+            _stopCause = null;
             await StopCoreAsync().ConfigureAwait(false);
             // Off for real (not a pause for a manual recording): the RAM goes back now, the next start is a cold one anyway.
             if (!Suspended)
@@ -2607,6 +2632,7 @@ public sealed class ReplayBufferService : IDisposable
             int cap = _memoryCapSeconds;
             if (cap == 0 || seconds < cap) _memoryCapSeconds = seconds;
             _memoryLimited = true;
+            _memoryCause = new LimitCause(LookbackLimit.LowRam, ram.AvailableBytes);
             if (EffectiveDurationSeconds < RingLookbackSeconds) _record.WriteLowMemory(now);
             Logger.Warn($"RAM buffer: only {DiskPlan.FormatBytes(ram.AvailableBytes)} RAM free (floor {DiskPlan.FormatBytes(BufferStoragePlanner.SafetyFloorBytes(ram.TotalBytes))}) - " +
                         $"budget {DiskPlan.FormatBytes(budget)}, freed {DiskPlan.FormatBytes(freed)}, lookback {DurationText.Format(EffectiveDurationSeconds)}");
