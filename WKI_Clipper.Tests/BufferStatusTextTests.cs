@@ -74,12 +74,34 @@ public sealed class BufferStatusTextTests
         => Assert.Null(BufferStatusText.ForecastWarning(
             new(300, GiB, 9 * GiB, "C:", true, new DiskDecision(300, false, false, GiB, 8 * GiB))));
 
+    private static StorageDecision Memory(StorageReason reason, int seconds, bool shortened)
+        => new(BufferStorageKind.Memory, reason, GiB, 2 * GiB, seconds, shortened);
+
+    [Fact]
+    public void The_memory_limit_is_named_with_its_value()
+    {
+        string text = BufferStatusText.MemoryWarning(Memory(StorageReason.MemoryChosen, 120, true))!;
+
+        Assert.StartsWith("Das Arbeitsspeicher-Limit (2", text);
+        Assert.Contains("2 min", text);
+        Assert.DoesNotContain("Zu wenig", text);
+    }
+
+    [Fact]
+    public void Too_little_free_memory_is_still_named_as_such()
+        => Assert.StartsWith("Zu wenig Arbeitsspeicher",
+            BufferStatusText.MemoryWarning(Memory(StorageReason.LowMemory, 120, true)));
+
+    [Fact]
+    public void A_memory_ring_that_fits_has_no_warning()
+        => Assert.Null(BufferStatusText.MemoryWarning(Memory(StorageReason.MemoryChosen, 300, false)));
+
     [Fact]
     public void English_names_both_lengths()
     {
         using var _ = TestLanguage.English();
 
-        Assert.StartsWith("Lookback 45 s, at most 1:30 min instead of 5 min: low free memory",
+        Assert.StartsWith("Lookback 45 s, at most 1:30 min instead of 5 min: little free memory",
             BufferStatusText.Lookback(Status(90, 45, LookbackLimit.LowRam, GiB), 2));
     }
 }

@@ -297,10 +297,9 @@ public partial class VideoSettingsView : UserControl
                 _bufferHint.Text = L.T(
                     $"Bestimmt, wie viel ein gespeicherter Clip ({ClipActions.BindingHint(host.Settings.Current, HotkeyActions.SaveReplay)}) enthält. Zwischenspeicher: Arbeitsspeicher, ca. {DiskPlan.FormatBytes(storage.EstimatedBytes)} (Grenze {DiskPlan.FormatBytes(storage.BudgetBytes)}) — keine Dateien auf der Platte, kein SSD-Verschleiß.",
                     $"Determines how much a saved clip ({ClipActions.BindingHint(host.Settings.Current, HotkeyActions.SaveReplay)}) contains. Buffer storage: RAM, about {DiskPlan.FormatBytes(storage.EstimatedBytes)} (limit {DiskPlan.FormatBytes(storage.BudgetBytes)}) — no files on the disk, no SSD wear.");
-                if (storage.Shortened)
+                if (BufferStatusText.MemoryWarning(storage) is { } memoryWarning)
                 {
-                    _bufferDiskWarn.Text = L.T($"Zu wenig Arbeitsspeicher — der Buffer läuft nur mit {DurationText.Format(storage.LookbackSeconds)}. Für längere Rückblicke „Automatisch“ oder „Nur Festplatte“ wählen.",
-                                               $"Not enough RAM — the buffer only runs with {DurationText.Format(storage.LookbackSeconds)}. For longer lookbacks choose “Automatic” or “Disk only”.");
+                    _bufferDiskWarn.Text = memoryWarning;
                     _bufferDiskWarn.Visibility = Visibility.Visible;
                 }
                 else _bufferDiskWarn.Visibility = Visibility.Collapsed;

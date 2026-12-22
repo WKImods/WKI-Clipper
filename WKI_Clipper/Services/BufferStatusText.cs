@@ -59,13 +59,28 @@ internal static class BufferStatusText
                                                    "Free some space or choose another buffer folder under Settings → Paths.");
     }
 
+    /// <summary>The settings page's warning for a memory ring shorter than the chosen length; null when it fits.</summary>
+    public static string? MemoryWarning(StorageDecision d)
+    {
+        if (!d.Shortened) return null;
+        string length = DurationText.Format(d.LookbackSeconds);
+        // MemoryChosen on a shortened ring = the budget of the settings; LowMemory = the free RAM.
+        string head = d.Reason == StorageReason.MemoryChosen
+            ? L.T($"Das Arbeitsspeicher-Limit ({DiskPlan.FormatBytes(d.BudgetBytes)}) begrenzt den Rückblick auf {length}.",
+                  $"The memory limit ({DiskPlan.FormatBytes(d.BudgetBytes)}) limits the lookback to {length}.")
+            : L.T($"Zu wenig Arbeitsspeicher — der Buffer läuft nur mit {length}.",
+                  $"Not enough RAM — the buffer only runs with {length}.");
+        return head + " " + L.T("Für längere Rückblicke „Automatisch“ oder „Nur Festplatte“ wählen.",
+                                "For longer lookbacks choose “Automatic” or “Disk only”.");
+    }
+
     private static string Why(BufferStatus s)
     {
         string size = DiskPlan.FormatBytes(s.LimitBytes);
         return s.Reason switch
         {
             LookbackLimit.LowRam => L.T("wenig Arbeitsspeicher frei, wird von selbst wieder länger",
-                                        "low free memory, it grows again on its own"),
+                                        "little free memory, it grows again on its own"),
             LookbackLimit.DriveFull => L.T($"auf {s.Drive} ist zu wenig Platz, wird wieder länger, sobald Platz frei ist",
                                            $"not enough space on {s.Drive}, it grows again once space is free"),
             LookbackLimit.DiskLimit => L.T($"durch „Festplatten-Cache maximal“ ({size}), für die volle Länge den Wert unter Video erhöhen",
