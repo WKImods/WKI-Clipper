@@ -51,6 +51,12 @@ public sealed class WgcWindowCapture : IDisposable
     /// <summary>Fired ONCE when the window closed or its content size changed.</summary>
     public event Action<string>? TargetInvalidated;
 
+    /// <summary>
+    /// True when the capture broke with an error; false when the window merely changed (new size, closed, not capturable).
+    /// Set before <see cref="TargetInvalidated"/> fires.
+    /// </summary>
+    public bool Failed { get; private set; }
+
     public static bool IsSupported
     {
         get { try { return GraphicsCaptureSession.IsSupported(); } catch { return false; } }
@@ -165,7 +171,7 @@ public sealed class WgcWindowCapture : IDisposable
         }
         catch (Exception ex)
         {
-            if (!_disposed) Invalidate(ex.Message);
+            if (!_disposed) Invalidate(ex.Message, failed: true);
         }
     }
 
@@ -180,9 +186,10 @@ public sealed class WgcWindowCapture : IDisposable
         }
     }
 
-    private void Invalidate(string reason)
+    private void Invalidate(string reason, bool failed = false)
     {
         if (_disposed || System.Threading.Interlocked.Exchange(ref _invalidated, 1) != 0) return;
+        Failed = failed;
         Logger.Info($"WGC target invalidated: {reason}");
         TargetInvalidated?.Invoke(reason);
     }

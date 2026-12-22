@@ -126,8 +126,16 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     private SaveReservation? _saveReservation;
+    // Restarts after a failed source, picture and sound apart: a headset with a loose contact must not use up the restarts
+    // the picture may need.
     private readonly CaptureRecoveryBudget _sourceRecovery = new();
+    private readonly CaptureRecoveryBudget _audioRecovery = new();
     private int _faultedGeneration = -1;
+    // Set when the sound failed too often: the next run records silence instead (once), with the reason for the user.
+    private string? _soundOffReason;
+    private bool _soundOffAnnounced;
+    // Audio tracks of the last run that had sound.
+    private int _audioTracks;
 
     // ---- RAM ring ----
     // The in-memory ring of this session; null while the buffer records to disk. Like the segment files it outlives
@@ -486,6 +494,8 @@ public sealed class ReplayBufferService : IDisposable
         // A start of its own is a new episode: its first start without a picture gets the toast again, a sleeping monitor its notice.
         _noPictureStreak = 0;
         _sleepAnnounced = false;
+        _soundOffReason = null;
+        _soundOffAnnounced = false;
     }
 
     // Assumes _lifecycleLock is held.
@@ -610,15 +620,21 @@ public sealed class ReplayBufferService : IDisposable
         _audio = new AudioTrackSet(_settings.Current, plan.SysMode, plan.AudioPid);
         AudioWarning = null;
         int captureGeneration = _generation;
-        _audio.SourceFailed += reason => SourceFailed(captureGeneration, reason);
-        IReadOnlyList<string>? audioArgs = null;
-        if (_audio.HasAnyAudio())
+        _audio.SourceFailed += reason => SourceFailed(captureGeneration, reason, audio: true);
+        IReadOnlyList<string>? audioArgs = TakeSilentAudio();
+        if (audioArgs is not null)
+        {
+            _audio.Dispose();
+            _audio = null;
+        }
+        else if (_audio.HasAnyAudio())
         {
             bool ok = _audio.Start();
             AudioWarning = _audio.LastError;
             if (ok)
             {
                 audioArgs = _audio.PipeArgs;
+                _audioTracks = audioArgs.Count;
             }
             else
             {
@@ -650,7 +666,7 @@ public sealed class ReplayBufferService : IDisposable
                     // needs a fixed WxH, so re-resolve + restart (history-
                     // preserving; falls back to monitor if the window is gone).
                     Logger.Info($"ReplayBuffer: WGC-Ziel ungültig ({reason}) — richte neu aus");
-                    SourceFailed(captureGeneration, reason);
+                    WindowTargetLost(captureGeneration, reason, ownWgcLocal.Failed);
                 };
                 _wgc.Start();
             }
@@ -1366,7 +1382,34 @@ public sealed class ReplayBufferService : IDisposable
         feed.Dispose();
     }
 
-    private void SourceFailed(int generation, string reason)
+    /// <summary>
+    /// The captured window is not what the run started with. A new size (F5 to fullscreen, a resolution change in the game's
+    /// menu) or a closed window is everyday life: the buffer restarts on the new target, without a message and without a limit.
+    /// Only a capture that broke counts as a failed source.
+    /// </summary>
+    private void WindowTargetLost(int generation, string reason, bool failed)
+    {
+        if (failed) SourceFailed(generation, reason);
+        else if (generation == Volatile.Read(ref _generation)) RequestRestart();
+    }
+
+    /// <summary>
+    /// The silent inputs of a run whose sound failed too often, one per track so its footage still joins the footage before;
+    /// null for every other run. Taken once: the restart after this one tries the sound again.
+    /// </summary>
+    private IReadOnlyList<string>? TakeSilentAudio()
+    {
+        if (_soundOffReason is not { } reason) return null;
+        _soundOffReason = null;
+        AudioWarning = reason;
+        return Enumerable.Repeat(FFmpegCommandBuilder.SilentAudioInput, Math.Max(1, _audioTracks)).ToList();
+    }
+
+    /// <summary>
+    /// A source of the running capture failed: restart, at most three times a minute. Then the picture is given up - but a
+    /// sound source never takes the picture with it, the buffer goes on silently.
+    /// </summary>
+    private void SourceFailed(int generation, string reason, bool audio = false)
     {
         _ = Task.Run(async () =>
         {
@@ -1375,10 +1418,24 @@ public sealed class ReplayBufferService : IDisposable
             {
                 if (!_wantedOn || !IsRunning || generation != _generation || _faultedGeneration == generation) return;
                 _faultedGeneration = generation;
-                if (_sourceRecovery.TryTake(DateTime.UtcNow))
+                if ((audio ? _audioRecovery : _sourceRecovery).TryTake(Clock()))
                 {
+                    if (audio) _soundOffAnnounced = false;   // a new episode
                     BufferInfo?.Invoke(this, L.T($"Aufnahmequelle ausgefallen, Buffer startet neu: {reason}",
                                                 $"Capture source failed, restarting buffer: {reason}"));
+                    RequestRestart();
+                }
+                else if (audio)
+                {
+                    Logger.Warn($"ReplayBuffer: the sound failed again ({reason}) - going on without it until the next restart");
+                    _soundOffReason = reason;
+                    if (!_soundOffAnnounced)
+                    {
+                        _soundOffAnnounced = true;
+                        BufferError?.Invoke(this, L.T(
+                            $"Der Ton ist mehrmals ausgefallen ({reason}). Der Buffer nimmt ohne Ton weiter auf und versucht es beim nächsten Neustart des Buffers wieder.",
+                            $"The sound failed several times ({reason}). The buffer keeps recording without sound and tries it again the next time it restarts."));
+                    }
                     RequestRestart();
                 }
                 else
