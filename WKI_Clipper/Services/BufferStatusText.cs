@@ -37,6 +37,28 @@ internal static class BufferStatusText
         };
     }
 
+    /// <summary>The settings page's warning for a length the disk cannot hold; null when it fits.</summary>
+    public static string? ForecastWarning(DiskForecast f)
+    {
+        if (f.Limit is not { } limit) return null;
+        string size = DiskPlan.FormatBytes(limit.Bytes);
+        string effective = DurationText.Format(f.Decision.EffectiveSeconds);
+        if (limit.Reason == LookbackLimit.DiskLimit)
+            return f.Decision.CannotStart
+                ? L.T($"„Festplatten-Cache maximal“ ({size}) ist zu klein, der Buffer kann nicht starten. Den Wert erhöhen.",
+                      $"“Maximum disk cache” ({size}) is too small, the buffer cannot start. Raise the value.")
+                : L.T($"„Festplatten-Cache maximal“ ({size}) begrenzt den Rückblick auf {effective}. Für die volle Länge den Wert erhöhen.",
+                      $"“Maximum disk cache” ({size}) limits the lookback to {effective}. Raise it for the full length.");
+
+        string head = L.T($"Auf {limit.Drive} ist zu wenig Platz (frei: {size}, „Freien Platz reservieren“ bleibt frei).",
+                          $"Not enough space on {limit.Drive} (free: {size}, “Keep disk space free” stays free).");
+        string consequence = f.Decision.CannotStart
+            ? L.T("Der Buffer kann nicht starten.", "The buffer cannot start.")
+            : L.T($"Der Rückblick ist auf {effective} begrenzt.", $"The lookback is limited to {effective}.");
+        return head + " " + consequence + " " + L.T("Platz schaffen oder unter Einstellungen → Pfade einen anderen Buffer-Ordner wählen.",
+                                                   "Free some space or choose another buffer folder under Settings → Paths.");
+    }
+
     private static string Why(BufferStatus s)
     {
         string size = DiskPlan.FormatBytes(s.LimitBytes);

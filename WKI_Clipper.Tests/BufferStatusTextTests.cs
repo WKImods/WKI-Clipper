@@ -44,6 +44,36 @@ public sealed class BufferStatusTextTests
     public void A_buffer_that_is_just_off_gives_no_reason()
         => Assert.Null(BufferStatusText.Stopped(Status(300, 0, running: false)));
 
+    private static DiskForecast Forecast(int effective, LookbackLimit reason, long bytes)
+        => new(1800, 7 * GiB, 3 * GiB, "C:", true, new DiskDecision(effective, effective > 0, effective == 0, 7 * GiB, 4 * GiB),
+            new LimitCause(reason, bytes, "C:"));
+
+    [Fact]
+    public void The_disk_limit_is_named_as_the_reason_not_the_drive()
+    {
+        string text = BufferStatusText.ForecastWarning(Forecast(900, LookbackLimit.DiskLimit, 8 * GiB))!;
+
+        Assert.StartsWith("„Festplatten-Cache maximal“ (8", text);
+        Assert.Contains("15 min", text);
+        Assert.DoesNotContain("zu wenig Platz", text);
+    }
+
+    [Theory]
+    [InlineData(900, "Der Rückblick ist auf 15 min begrenzt.")]
+    [InlineData(0, "Der Buffer kann nicht starten.")]
+    public void A_full_drive_is_named_as_the_reason(int effective, string consequence)
+    {
+        string text = BufferStatusText.ForecastWarning(Forecast(effective, LookbackLimit.DriveFull, 3 * GiB))!;
+
+        Assert.StartsWith("Auf C: ist zu wenig Platz", text);
+        Assert.Contains(consequence, text);
+    }
+
+    [Fact]
+    public void A_length_that_fits_has_no_warning()
+        => Assert.Null(BufferStatusText.ForecastWarning(
+            new(300, GiB, 9 * GiB, "C:", true, new DiskDecision(300, false, false, GiB, 8 * GiB))));
+
     [Fact]
     public void English_names_both_lengths()
     {

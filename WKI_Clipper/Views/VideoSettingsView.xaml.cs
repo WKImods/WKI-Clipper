@@ -324,17 +324,9 @@ public partial class VideoSettingsView : UserControl
                 : L.T("Der freie Speicher oder die Puffergröße konnten nicht ermittelt werden. Wähle einen lokalen Pufferordner oder den RAM-Puffer.",
                       "Free space or cache size could not be measured. Choose a local buffer folder or the RAM buffer.") + why;
 
-            var d = f.Decision;
-            if (f.Known && d.CannotStart)
+            if (BufferStatusText.ForecastWarning(f) is { } warning)
             {
-                _bufferDiskWarn.Text = L.T($"Cachelimit oder freie Speicherreserve auf {f.Drive} reichen nicht aus. Prüfe die Grenzen oder wähle unter Einstellungen → Pfade einen anderen Buffer-Ordner.",
-                                           $"The cache limit or free-space reserve on {f.Drive} is too small. Check the limits or select another buffer folder under Settings → Paths.");
-                _bufferDiskWarn.Visibility = Visibility.Visible;
-            }
-            else if (f.Known && d.Shortened)
-            {
-                _bufferDiskWarn.Text = L.T($"Cachelimit oder freie Speicherreserve begrenzen den Rückblick auf {DurationText.Format(d.EffectiveSeconds)}.",
-                                           $"The cache limit or free-space reserve restricts lookback to {DurationText.Format(d.EffectiveSeconds)}.");
+                _bufferDiskWarn.Text = warning;
                 _bufferDiskWarn.Visibility = Visibility.Visible;
             }
             else _bufferDiskWarn.Visibility = Visibility.Collapsed;

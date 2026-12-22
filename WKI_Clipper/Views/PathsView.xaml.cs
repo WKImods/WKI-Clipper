@@ -25,8 +25,8 @@ public partial class PathsView : UserControl
             L.T("Hier landen PNG-Screenshots vom aktiven Monitor.",
                 "PNG screenshots of the active monitor end up here.")),
         (PathKind.Buffer,      L.T("Buffer-Ordner (temporär)", "Buffer folder (temporary)"),
-            L.T("Live-Segmente des Replay-Buffers (bei 30 min Rückblick ca. 6–7 GB, „Sehr hoch“ bis ~25 GB) — am besten auf ein Laufwerk mit viel Platz. Beim Wechsel wird der alte Ordner geleert.",
-                "Live segments of the replay buffer (about 6–7 GB for a 30 min lookback, up to ~25 GB at “Very high”) — best on a drive with plenty of space. The old folder is emptied when you switch.")),
+            L.T("Live-Segmente des Replay-Buffers (bei 30 min Rückblick ca. 6–7 GB, „Sehr hoch“ bis ~25 GB) — am besten auf ein Laufwerk mit viel Platz. „Festplatten-Cache maximal“ unter Video begrenzt die Größe (Standard 8 GB); reicht das nicht, wird der Rückblick kürzer. Beim Wechsel wird der alte Ordner geleert.",
+                "Live segments of the replay buffer (about 6–7 GB for a 30 min lookback, up to ~25 GB at “Very high”) — best on a drive with plenty of space. “Maximum disk cache” under Video limits the size (8 GB by default); if that is not enough, the lookback gets shorter. The old folder is emptied when you switch.")),
     };
 
     // One entry per row: re-checks a row whose last edit was refused, because a change in
