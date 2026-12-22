@@ -610,13 +610,19 @@ public sealed class FFmpegJobRunnerIntegrationTests : IDisposable
     public async Task A_healthy_slow_job_is_not_mistaken_for_a_hung_one()
     {
         if (_ffmpeg is null) return;
-        using var runner = NewRunner();
-        // paced in real time for 3 s; the watchdog allows only 1.5 s without progress
-        var job = TestClip(Path.Combine(_dir, "slow.mp4"), 3, realtime: true) with { StallTimeout = TimeSpan.FromSeconds(1.5) };
+        // No read counter: only the progress lines may keep this job alive.
+        using var runner = new FFmpegJobRunner(_ffmpeg, null, PartsFile) { ReadCounter = _ => null };
+        // Paced in real time for 12 s, twice what the watchdog allows without progress. The allowance is that generous
+        // because it also covers ffmpeg's start-up: the clock runs before the process exists, and under load the first
+        // progress line can take several seconds.
+        var stallAfter = TimeSpan.FromSeconds(6);
+        var job = TestClip(Path.Combine(_dir, "slow.mp4"), 12, realtime: true) with { StallTimeout = stallAfter };
 
+        var watch = Stopwatch.StartNew();
         var result = await runner.RunAsync(job, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.True(result.Succeeded, result.Message + result.StderrTail);
+        Assert.True(watch.Elapsed > stallAfter, "ran only " + watch.Elapsed);   // else it proves nothing
     }
 
     [Fact]
