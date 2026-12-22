@@ -292,6 +292,7 @@ public sealed class HotkeyService : IDisposable
         }
     }
 
+    /// <summary>For the log only; what the user reads comes from <see cref="ViewModels.HotkeyEntryViewModel.Describe"/>.</summary>
     public static string DescribeBinding(HotkeyBinding b)
     {
         var mods = b.Modifiers == HotkeyModifier.None ? "" : (b.Modifiers + "+");

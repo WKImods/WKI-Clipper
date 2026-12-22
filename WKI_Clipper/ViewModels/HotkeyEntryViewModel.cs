@@ -43,6 +43,12 @@ public static class HotkeyEntryViewModel
         0x28 => "↓",
         0x2D => "Einfg",
         0x2E => "Entf",
+        >= 0x60 and <= 0x69 => "Num " + (vk - 0x60),  // like ClickerHotkey.KeyName
+        0x6A => "Num *",
+        0x6B => "Num +",
+        0x6D => "Num -",
+        0x6E => "Num ,",
+        0x6F => "Num /",
         _ => $"VK_0x{vk:X}"
     };
 }
