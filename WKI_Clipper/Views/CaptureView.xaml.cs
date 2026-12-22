@@ -421,23 +421,22 @@ public partial class CaptureView : UserControl
             _noteText!.Visibility = Visibility.Collapsed;
         }
 
-        if (host.ReplayBuffer.IsRunning)
+        var buffer = host.ReplayBuffer.Status;   // read once: every number of the line belongs together
+        if (buffer.Running)
         {
             _bufferDot!.Fill = new SolidColorBrush(Green);
-            string avail = DurationText.FormatActual(host.ReplayBuffer.AvailableSeconds());
-            string limited = host.ReplayBuffer.DiskLimited ? L.T(" (gekürzt: wenig Platz)", " (shortened: low space)")
-                           : host.ReplayBuffer.MemoryLimited ? L.T(" (gekürzt: wenig Arbeitsspeicher)", " (shortened: low RAM)") : "";
+            string lookback = BufferStatusText.Lookback(buffer, settings.ReplayBuffer.SegmentDurationSeconds);
             string storage = host.ReplayBuffer.StorageLine is { } line ? " · " + line : "";
-            // The "shortened" hint belongs to the ring value ({avail}), so it sits right behind it; F9 may save less
-            // (a game's own length) - the note comes after.
+            // F9 may save less than the ring holds (a game's own length) - the note comes after the ring values.
             string shorter = host.F9StatusNote() is { } note ? " · " + note : "";
-            _bufferText!.Text = L.T($"Buffer aktiv · {avail} verfügbar{limited} · Clip speichern ({clipKey}){shorter}{storage}",
-                                    $"Buffer active · {avail} available{limited} · Save clip ({clipKey}){shorter}{storage}");
+            _bufferText!.Text = L.T($"Buffer aktiv · {lookback} · Clip speichern ({clipKey}){shorter}{storage}",
+                                    $"Buffer active · {lookback} · Save clip ({clipKey}){shorter}{storage}");
         }
         else
         {
             _bufferDot!.Fill = new SolidColorBrush(Grey);
-            _bufferText!.Text = L.T($"Buffer aus · Start ({bufferKey})", $"Buffer off · Start ({bufferKey})");
+            string why = BufferStatusText.Stopped(buffer) is { } reason ? ": " + reason : "";
+            _bufferText!.Text = L.T($"Buffer aus{why} · Start ({bufferKey})", $"Buffer off{why} · Start ({bufferKey})");
         }
 
         if (host.ManualRecording.IsRecording)
@@ -501,10 +500,12 @@ public partial class CaptureView : UserControl
 
     private FrameworkElement MakeIconRow(System.Windows.Shapes.Ellipse dot, TextBlock text)
     {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2) };
-        sp.Children.Add(dot);
-        sp.Children.Add(text);
-        return sp;
+        // A DockPanel gives the text the remaining width, so it wraps; a horizontal StackPanel would cut it off.
+        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+        DockPanel.SetDock(dot, Dock.Left);
+        row.Children.Add(dot);
+        row.Children.Add(text);
+        return row;
     }
 
     private System.Windows.Shapes.Ellipse MakeDot() => new()
