@@ -689,6 +689,27 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         Assert.True(File.Exists(seg), "a warm restart emptied the folder in use");
     }
 
+    [Fact]
+    public async Task Two_clips_saved_in_the_same_second_are_two_files()
+    {
+        if (_ffmpeg is null) return;
+        RunningWithFootage();
+        var pressed = new DateTime(2026, 12, 23, 18, 42, 33, DateTimeKind.Utc);
+        _buffer.Clock = () => pressed;
+
+        var first = await _buffer.SaveLastAsync(5);
+        var kept = File.ReadAllBytes(first!);
+        var second = await _buffer.SaveLastAsync();
+
+        string name = $"Clip_{pressed.ToLocalTime():yyyy-MM-dd_HH-mm-ss}";
+        Assert.Equal(name + ".mp4", Path.GetFileName(first));
+        Assert.Equal(name + " (2).mp4", Path.GetFileName(second));
+        Assert.Equal(kept, File.ReadAllBytes(first!));
+        Assert.True(new FileInfo(second!).Length > kept.Length, "the second clip is the longer one");
+        // Nothing but the two clips: the .part and the helper files carried the second name, not the first one's.
+        Assert.Equal(2, Directory.GetFiles(Path.GetDirectoryName(first!)!).Length);
+    }
+
     // ---- not enough room for an output ----
 
     /// <summary>A running buffer with a few seconds of footage.</summary>

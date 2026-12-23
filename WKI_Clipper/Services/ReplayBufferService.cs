@@ -2005,7 +2005,9 @@ public sealed class ReplayBufferService : IDisposable
 
             SetDiskPins(plan.Segments);
             var clipsDir = OutputDirectory(game);
-            var outputPath = Path.Combine(clipsDir, $"Clip_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4");
+            // Two saves can finish within one second: the second one must not replace the first.
+            var outputPath = FFmpegJobRules.UniquePath(
+                Path.Combine(clipsDir, $"Clip_{Clock().ToLocalTime():yyyy-MM-dd_HH-mm-ss}.mp4"), File.Exists);
             // Written as .part and renamed on success, so the gallery never lists a half-written clip.
             var partPath = ClipOutputFiles.PartPathFor(outputPath);
             long concatBytes = (long)Math.Ceiling(plan.TotalBytes * 1.10) + SaveWriteMargin;

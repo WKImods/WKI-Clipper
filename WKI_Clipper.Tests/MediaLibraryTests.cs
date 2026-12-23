@@ -34,6 +34,30 @@ public sealed class MediaLibraryTests : IDisposable
     }
 
     [Fact]
+    public async Task ASecondClipOfTheSameSecondIsSortedByItsDateAndNotByItsName()
+    {
+        var saved = new DateTime(2026, 12, 23, 18, 42, 33, DateTimeKind.Utc);
+        void Capture(string name, double secondsLater)
+        {
+            var path = Path.Combine(_root, name);
+            File.WriteAllText(path, "");
+            File.SetLastWriteTimeUtc(path, saved.AddSeconds(secondsLater));
+        }
+        Capture("Clip_2026-12-23_19-42-33 (2).mp4", 0.8);
+        Capture("Clip_2026-12-23_19-42-33.mp4", 0.2);
+        Capture("Clip_2026-12-23_19-42-34.mp4", 1.5);
+        Capture("Clip_2026-12-23_19-42-30.mp4", -3);
+
+        var library = await MediaLibrary.ReadAsync(_root, _root, default);
+        var newest = library.Query(MediaFilter.All, null, "", false, MediaSort.Newest, _ => "", _ => false, default).ToList();
+
+        Assert.Equal(new[] { "Clip_2026-12-23_19-42-34.mp4", "Clip_2026-12-23_19-42-33 (2).mp4", "Clip_2026-12-23_19-42-33.mp4", "Clip_2026-12-23_19-42-30.mp4" },
+            newest.Select(e => Path.GetFileName(e.Identity.Path)));
+        Assert.All(newest, e => Assert.Equal(MediaKind.Clip, e.Kind));
+        Assert.Equal(saved.AddSeconds(0.8).ToLocalTime(), newest[1].CreatedAt);
+    }
+
+    [Fact]
     public void ReplacingARequestCancelsAndInvalidatesItsPredecessor()
     {
         var session = new GalleryLoadSession();

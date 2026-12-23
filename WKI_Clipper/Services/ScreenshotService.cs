@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -19,6 +20,7 @@ namespace WKI_Clipper.Services;
 public sealed class ScreenshotService
 {
     private readonly SettingsService _settings;
+    private readonly HashSet<string> _inProgress = new(StringComparer.OrdinalIgnoreCase);
 
     public event EventHandler<string>? ScreenshotSaved;
     public event EventHandler<string>? ScreenshotFailed;
@@ -64,12 +66,13 @@ public sealed class ScreenshotService
         }
         if (source.Resolution.IsFallback)
             Logger.Warn($"Screenshot: {source.Resolution.Reason} - taking the primary monitor '{source.Label}'");
-        var path = Path.Combine(outDir, FileName(source.Resolution.Display?.FriendlyName, ts));
+        var path = ReservePath(Path.Combine(outDir, FileName(source.Resolution.Display?.FriendlyName, ts)));
 
-        // Hide our own overlay so it isn't in the shot; let it actually disappear.
-        var hider = OverlayHider?.Invoke();
+        IDisposable? hider = null;
         try
         {
+            // Hide our own overlay so it isn't in the shot; let it actually disappear.
+            hider = OverlayHider?.Invoke();
             if (hider != null) await Task.Delay(150);
 
             // Primary: DXGI Desktop Duplication (ddagrab) — captures the whole monitor
@@ -91,10 +94,30 @@ public sealed class ScreenshotService
         finally
         {
             hider?.Dispose();
+            ReleasePath(path);
         }
 
         ScreenshotFailed?.Invoke(this, path);
         return null;
+    }
+
+    /// <summary>
+    /// The name of a new screenshot. Two presses within one second get the same timestamp, and the second one may come
+    /// while the first file is still being taken: such a name counts as taken too, until <see cref="ReleasePath"/>.
+    /// </summary>
+    internal string ReservePath(string desiredPath)
+    {
+        lock (_inProgress)
+        {
+            var path = FFmpegJobRules.UniquePath(desiredPath, p => _inProgress.Contains(p) || File.Exists(p));
+            _inProgress.Add(path);
+            return path;
+        }
+    }
+
+    internal void ReleasePath(string path)
+    {
+        lock (_inProgress) _inProgress.Remove(path);
     }
 
     /// <summary>"Shot_LG-ULTRAGEAR+_2026-11-09_12-00-00.png": the monitor's Windows name, file-safe; "Display" without one.</summary>

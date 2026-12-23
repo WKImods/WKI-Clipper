@@ -400,7 +400,6 @@ public sealed class MemoryBufferIntegrationTests : IClassFixture<TsFootageFixtur
         Assert.Equal(10, first.RequestedSeconds);
         Assert.InRange(first.Seconds, 8.9, 11.1);   // whole 1 s segments that ended inside the last 10 s
 
-        await Task.Delay(1100);   // the next clip gets another file name (one per second)
         _buffer.ClipSecondsAtPress = () => 600;     // longer than the ring: capped at the 30 s lookback
         var capped = await _buffer.SaveLastAsync();
         Assert.NotNull(capped);
