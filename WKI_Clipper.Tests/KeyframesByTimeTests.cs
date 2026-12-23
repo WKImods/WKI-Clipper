@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using NAudio.Wave;
 using WKI_Clipper.Models;
 using WKI_Clipper.Services;
 using Xunit;
@@ -156,26 +158,25 @@ public sealed class KeyframesByTimeTests : IDisposable
         => (typeof(ReplayBufferService).GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new MissingFieldException(nameof(ReplayBufferService), field)).SetValue(_buffer, value);
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task With_12_of_60_pictures_a_segment_stays_a_segment_and_a_15_second_save_finds_material(bool ram)
+    /// <summary>
+    /// Records with the buffer's own command line, presses F9 after <paramref name="pressAt"/> seconds with the recording
+    /// running, and lets <paramref name="end"/> finish it. Returns the clip and the lengths of the complete segments.
+    /// </summary>
+    private async Task<(string? Clip, List<double> Lengths)> RecordAndSaveAsync(bool ram, string videoArgs, string audioArgs,
+        double pressAt, Func<FFmpegService, Task> end, Func<string, string>? change = null)
     {
-        if (_ffmpeg is null) return;
-        const int seconds = 27;
         var mode = KeyframePolicy.Effective(_settings.Current.ReplayBuffer);
         var ring = RingPlan.Create(15, Segment);
         var args = FFmpegCommandBuilder.Build(_settings.Current, Path.Combine(BufferDir, "seg_0_%02d.mp4"), segmentOutput: true,
-            segmentDurationSec: Segment, segmentWrap: ring.Wrap, audioPipeArgs: new[] { FFmpegCommandBuilder.SilentAudioInput },
-            source: TestSources.Output(0), videoInputArgs: $"-re -f lavfi -t {seconds} -i \"testsrc2=s=160x90:r={SetFps},{Select}\"",
-            keyframes: mode, mpegTsPipe: ram);
-        args = args.Replace("-c:a aac", "-shortest -c:a aac");   // the silent track has no end of its own
+            segmentDurationSec: Segment, segmentWrap: ring.Wrap, audioPipeArgs: new[] { audioArgs },
+            source: TestSources.Output(0), videoInputArgs: videoArgs, keyframes: mode, mpegTsPipe: ram);
 
         using var store = new MemorySegmentStore(64L << 20);
         using var ffmpeg = new FFmpegService(_ffmpeg);
         var errors = new ConcurrentQueue<string>();
-        ffmpeg.StdErrLine += (_, l) => { if (!string.IsNullOrWhiteSpace(l)) errors.Enqueue(l); };
-        ffmpeg.Start(args);
+        // What ffmpeg says about every sound pipe ("Guessed Channel Layout: stereo") is no error.
+        ffmpeg.StdErrLine += (_, l) => { if (!string.IsNullOrWhiteSpace(l) && !l.Contains("Guessed Channel")) errors.Enqueue(l); };
+        ffmpeg.Start(change?.Invoke(args) ?? args);
         var started = DateTime.UtcNow;
         using var feed = ram
             ? new MemoryBufferFeed(ffmpeg.StandardOutputStream!, store.OpenWriter(0), Segment,
@@ -196,11 +197,10 @@ public sealed class KeyframesByTimeTests : IDisposable
             .GetField("_generations", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(_buffer)!;
         generations[0] = new GenerationInfo(0, identity, "Arma", started, null);
 
-        // The press, in the middle of a segment and with the recording running.
-        await Task.Delay(started.AddSeconds(22.5) - DateTime.UtcNow);
+        await Task.Delay(started.AddSeconds(pressAt) - DateTime.UtcNow);
         var clip = await _buffer.SaveLastAsync();
 
-        while (ffmpeg.IsRunning) await Task.Delay(100);
+        await end(ffmpeg);
         ffmpeg.WaitForStdErrEnd(TimeSpan.FromSeconds(5));
         if (feed is not null) Assert.True(feed.WaitForEnd(TimeSpan.FromSeconds(10)), "the reader did not finish");
         Assert.Empty(errors);
@@ -210,6 +210,21 @@ public sealed class KeyframesByTimeTests : IDisposable
             : FfRun.SegmentsOf(BufferDir, 0).SkipLast(1)   // the last one is what the end of the recording left over
                 .Select(f => Mp4Duration.TryReadConcatDuration(f, out var d) ? d.TotalSeconds : -1).ToList();
         _out.WriteLine($"{(ram ? "RAM" : "disk")}, {mode}: segments {string.Join(" / ", lengths.Select(l => l.ToString("0.000")))} s");
+        return (clip, lengths);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_12_of_60_pictures_a_segment_stays_a_segment_and_a_15_second_save_finds_material(bool ram)
+    {
+        if (_ffmpeg is null) return;
+        const int seconds = 27;
+        // The press comes in the middle of a segment.
+        var (clip, lengths) = await RecordAndSaveAsync(ram, $"-re -f lavfi -t {seconds} -i \"testsrc2=s=160x90:r={SetFps},{Select}\"",
+            FFmpegCommandBuilder.SilentAudioInput, pressAt: 22.5,
+            end: async ffmpeg => { while (ffmpeg.IsRunning) await Task.Delay(100); },
+            change: args => args.Replace("-c:a aac", "-shortest -c:a aac"));   // the silent track has no end of its own
 
         Assert.True(lengths.Count >= 5, $"only {lengths.Count} complete segments in {seconds} s: {string.Join(" / ", lengths)}");
         Assert.All(lengths, (l, i) => Assert.InRange(l, Segment - LargestPictureGap - 0.001,
@@ -222,5 +237,123 @@ public sealed class KeyframesByTimeTests : IDisposable
         // Whole segments that ended inside the last 15 s, the newest of them at most one segment before the press.
         Assert.InRange(info.Seconds, 15 - LargestPictureGap - 0.001, 15 + LargestPictureGap + 0.001);
         _out.WriteLine($"saved {info.Seconds:0.000} s");
+    }
+
+    // The same through the app's own pipes, for a captured window: the pump gets 12 pictures per second through instead of 60.
+    // Those used to count as a fifth of a second, so the segments took 25 s and the picture was far behind the sound.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_slowed_window_pump_keeps_the_segments_and_the_sound_in_time(bool ram)
+    {
+        if (_ffmpeg is null) return;
+        using var window = new FlashAndBeep(atSeconds: 8.2, msPerPicture: 80);
+        var (clip, lengths) = await RecordAndSaveAsync(ram, window.VideoArgs, window.AudioArgs, pressAt: 12.5,
+            end: ffmpeg => ffmpeg.StopAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.True(lengths.Count >= 2, $"only {lengths.Count} complete segments in 12.5 s");
+        Assert.Empty(_failed);
+        Assert.NotNull(clip);
+        Assert.All(lengths.Take(2), l => Assert.InRange(l, Segment - 0.5, Segment + 0.5));
+        window.AssertInTime(_ffmpeg, clip!, _out);
+    }
+
+    /// <summary>Ctrl+F9: one mp4, no segments. ffmpeg used to fill it up to 60 pictures per second itself.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(80)]
+    public async Task A_window_recording_keeps_the_sound_in_time(int msPerPicture)
+    {
+        if (_ffmpeg is null) return;
+        using var window = new FlashAndBeep(atSeconds: 5, msPerPicture);
+        var file = Path.Combine(_dir, "recording.mp4");
+        using var ffmpeg = new FFmpegService(_ffmpeg);
+        ffmpeg.Start(FFmpegCommandBuilder.Build(_settings.Current, file, segmentOutput: false,
+            audioPipeArgs: new[] { window.AudioArgs }, source: TestSources.Output(0), videoInputArgs: window.VideoArgs));
+        await Task.Delay(TimeSpan.FromSeconds(7));
+        await ffmpeg.StopAsync(TimeSpan.FromSeconds(10));
+
+        window.AssertInTime(_ffmpeg, file, _out);
+        Assert.True(Mp4Duration.TryReadConcatDuration(file, out var length));
+        Assert.InRange(length.TotalSeconds, 5.5, 8.5);
+    }
+}
+
+/// <summary>A captured window that turns white in the moment its sound starts, through the app's own pipes.</summary>
+internal sealed class FlashAndBeep : IDisposable
+{
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private readonly VideoPipeService _video;
+    private readonly AudioPipeService _audio;
+
+    public string VideoArgs => _video.FFmpegInputArgs;
+    public string AudioArgs => _audio.FFmpegInputArgs;
+
+    /// <param name="msPerPicture">How long the pump is held up with every picture.</param>
+    public FlashAndBeep(double atSeconds, int msPerPicture)
+    {
+        _video = new VideoPipeService(160, 90, 60, picture =>
+        {
+            Array.Fill(picture, _clock.Elapsed.TotalSeconds >= atSeconds ? (byte)255 : (byte)0);
+            if (msPerPicture > 0) Thread.Sleep(msPerPicture);
+            return true;
+        });
+        _video.Start();
+        var settings = new AppSettings();
+        settings.Audio.RecordMicrophone = false;
+        settings.Audio.SystemVolume = 1;
+        _audio = new AudioPipeService(settings, SystemAudioMode.AllAudio) { CaptureFactory = _ => new Beep(_clock, atSeconds) };
+        Assert.True(_audio.Start(), _audio.LastError);
+    }
+
+    public void AssertInTime(string ffmpeg, string file, ITestOutputHelper output)
+    {
+        double flash = Assert.Single(FfRun.FlashOnsets(ffmpeg, file));
+        double beep = FfRun.BeepOnsets(ffmpeg, file).First();
+        output.WriteLine($"flash at {flash:0.000} s, beep at {beep:0.000} s");
+        Assert.InRange(flash - beep, -0.25, 0.25);
+    }
+
+    public void Dispose()
+    {
+        _audio.Dispose();
+        _video.Dispose();
+    }
+
+    private sealed class Beep(Stopwatch clock, double atSeconds) : IWaveIn
+    {
+        private volatile bool _running;
+
+        public WaveFormat WaveFormat { get; set; } = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        public event EventHandler<WaveInEventArgs>? DataAvailable;
+        public event EventHandler<StoppedEventArgs>? RecordingStopped { add { } remove { } }
+
+        public void StartRecording()
+        {
+            _running = true;
+            long next = clock.ElapsedMilliseconds * 48;
+            new Thread(() =>
+            {
+                while (_running)
+                {
+                    Thread.Sleep(10);
+                    for (; next + 480 <= clock.ElapsedMilliseconds * 48; next += 480)
+                    {
+                        var packet = new byte[480 * 8];
+                        for (int i = 0; i < 480; i++)
+                        {
+                            double t = (next + i) / 48000.0;
+                            float value = t < atSeconds ? 0 : (float)(0.5 * Math.Sin(2 * Math.PI * 1000 * t));
+                            BitConverter.TryWriteBytes(packet.AsSpan(i * 8), value);
+                            BitConverter.TryWriteBytes(packet.AsSpan(i * 8 + 4), value);
+                        }
+                        DataAvailable?.Invoke(this, new WaveInEventArgs(packet, packet.Length));
+                    }
+                }
+            }) { IsBackground = true }.Start();
+        }
+
+        public void StopRecording() => _running = false;
+        public void Dispose() => _running = false;
     }
 }
