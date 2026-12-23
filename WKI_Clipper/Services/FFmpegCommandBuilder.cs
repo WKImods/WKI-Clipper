@@ -55,7 +55,7 @@ public static class FFmpegCommandBuilder
     /// </param>
     /// <param name="keyframes">
     /// Keyframe placement for the replay buffer (<paramref name="segmentOutput"/> only; manual recordings never
-    /// get keyframe arguments). The default adds nothing, so the command line stays what it always was.
+    /// get keyframe arguments). The buffer passes <see cref="KeyframePolicy.Effective"/>; the encoder default adds nothing.
     /// </param>
     public static string Build(AppSettings settings, string outputPath, bool segmentOutput,
         int segmentDurationSec = 5, int segmentWrap = 12, IReadOnlyList<string>? audioPipeArgs = null,

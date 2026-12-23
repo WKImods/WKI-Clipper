@@ -69,7 +69,7 @@ public sealed class KeyframePolicyTests
         => Assert.Equal(expected, KeyframePolicy.EncoderArgs(codec, fps, seg, KeyframeMode.ForcedBoundaryWithSegmentGop));
 
     [Fact]
-    public void Every_keyframe_mode_except_the_default_gets_the_half_frame_segment_delta()
+    public void Every_keyframe_mode_except_the_encoder_default_gets_the_half_frame_segment_delta()
     {
         foreach (var mode in System.Enum.GetValues<KeyframeMode>())
             Assert.Equal(mode != KeyframeMode.EncoderDefault, KeyframePolicy.SegmentTimeDelta(60, mode) is not null);
@@ -98,8 +98,8 @@ public sealed class KeyframePolicyTests
     }
 
     [Fact]
-    public void Default_stays_the_encoder_default_until_the_measurement_has_passed()
-        => Assert.Equal(KeyframeMode.EncoderDefault, KeyframePolicy.Default);
+    public void Default_places_the_key_frames_by_time_and_not_by_counted_pictures()
+        => Assert.Equal(KeyframeMode.ForcedBoundaryWithSegmentGop, KeyframePolicy.Default);
 
     [Fact]
     public void Effective_honours_the_override()

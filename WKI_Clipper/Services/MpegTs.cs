@@ -165,7 +165,9 @@ internal interface ITsSegmentSink
 
 /// <summary>
 /// Splits ffmpeg's MPEG-TS output into segments that each start with PAT/PMT and a video key frame, the way the segment
-/// muxer cuts mp4 files: a cut happens at the first key frame at least <c>segment - delta</c> after the segment start.
+/// muxer cuts mp4 files: a cut happens at the first key frame at or after every multiple of the segment length (less the
+/// delta), counted from the first picture - not from the last cut. With few pictures the key frame of one boundary comes a
+/// little late and the next one on time: measured from the late one that is too early, and the segment became two long.
 /// Timestamps are unwrapped to 64 bits, so durations stay right across the 26.5 h PTS wrap.
 ///
 /// PSI and PCR-only packets are held back until the next elementary-stream packet: the PAT/PMT that ffmpeg writes right
@@ -175,7 +177,8 @@ internal interface ITsSegmentSink
 internal sealed class MpegTsSegmenter
 {
     private readonly ITsSegmentSink _sink;
-    private readonly long _cutTicks;
+    private readonly long _segmentTicks;
+    private readonly long _deltaTicks;
     private readonly byte[] _carry = new byte[MpegTs.PacketSize];
     private int _carryLength;
     private readonly List<byte> _pending = new(MpegTs.PacketSize * 4);
@@ -189,7 +192,7 @@ internal sealed class MpegTsSegmenter
     private bool _havePat, _havePmt;
 
     private bool _started;
-    private long _segmentStart;
+    private long _nextCut;
     private long _ptsReference = -1;
     private long _lastVideoPts = long.MinValue;
     private long _prevVideoPts = long.MinValue;
@@ -201,9 +204,8 @@ internal sealed class MpegTsSegmenter
     public MpegTsSegmenter(ITsSegmentSink sink, int segmentSeconds, double? deltaSeconds = null)
     {
         _sink = sink;
-        long target = (long)Math.Max(1, segmentSeconds) * MpegTs.ClockRate;
-        long delta = (long)Math.Round(Math.Max(0, deltaSeconds ?? 0) * MpegTs.ClockRate);
-        _cutTicks = Math.Max(1, target - delta);
+        _segmentTicks = (long)Math.Max(1, segmentSeconds) * MpegTs.ClockRate;
+        _deltaTicks = Math.Min(_segmentTicks - 1, (long)Math.Round(Math.Max(0, deltaSeconds ?? 0) * MpegTs.ClockRate));
     }
 
     /// <summary>Stream type of the video in the PMT (0 while unknown).</summary>
@@ -378,11 +380,13 @@ internal sealed class MpegTsSegmenter
     {
         if (!_started)
         {
+            _nextCut = pts + _segmentTicks;
             Begin(pts);
         }
-        else if (pts - _segmentStart >= _cutTicks)
+        else if (pts >= _nextCut - _deltaTicks)
         {
             _sink.SegmentEnded(pts);
+            do _nextCut += _segmentTicks; while (pts >= _nextCut - _deltaTicks);
             Begin(pts);
         }
         _sink.PictureStarted();
@@ -391,7 +395,6 @@ internal sealed class MpegTsSegmenter
     private void Begin(long pts)
     {
         _started = true;
-        _segmentStart = pts;
         var psi = new byte[(_havePat ? MpegTs.PacketSize : 0) + (_havePmt ? MpegTs.PacketSize : 0)];
         if (_havePat) _pat.CopyTo(psi, 0);
         if (_havePmt) _pmt.CopyTo(psi, _havePat ? MpegTs.PacketSize : 0);

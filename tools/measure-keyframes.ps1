@@ -8,9 +8,10 @@
   segment exactly one segment long - if the encoder honours it and the extra IDR frames do not hurt. This script
   encodes one source clip four ways with the buffer's own encoder arguments and compares them:
 
-    A  EncoderDefault                 (today)
+    A  EncoderDefault                 (the buffer up to 0.21.0; its GOP counts pictures, so it only fits at the full rate)
     B  ForcedAtSegmentBoundary        (-force_key_frames expr + forced-IDR flag + -segment_time_delta)
-    C  ForcedBoundaryWithSegmentGop   (B + -g fps*segment seconds: the encoder's own keyframes coincide with the forced ones)
+    C  ForcedBoundaryWithSegmentGop   (B + -g fps*segment seconds: the encoder's own keyframes coincide with the forced ones;
+                                       the buffer's default since 0.21.1)
     D  FixedOneSecondGop              (-g fps + -segment_time_delta)
 
   Per variant two encodes of the same excerpt: (a) segmented exactly like the buffer, (b) one continuous file
@@ -20,7 +21,7 @@
     (1) >= 95 % of the segments (the last one excluded) last segment seconds +- 1 frame
     (2) VMAF drop <= 0.5   (no libvmaf: SSIM-All drop <= 0.002 AND PSNR drop <= 0.3 dB)
     (3) bitrate within +-3 % of A
-  Winner: C if it passes and has <= B's IDRs per minute; else B; else D; none -> keep EncoderDefault.
+  Winner: C if it passes and has <= B's IDRs per minute; else B; else D; none -> EncoderDefault.
 
   Needs PowerShell 5.1 and an ffmpeg with the buffer's encoder (h264_amf etc.); no admin rights. Reads the app's
   settings.json read-only; writes only below -OutDir (never into the clips folder).

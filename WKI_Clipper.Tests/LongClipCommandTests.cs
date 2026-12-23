@@ -26,8 +26,8 @@ public sealed class LongClipCommandTests
     private const string RealPictureTimes =
         "-fps_mode vfr -bsf:v setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_PTS,PTS),NEXT_PTS-PTS,DURATION)' ";
 
-    // The exact buffer command line before Phase 4. EncoderDefault must keep reproducing it byte for byte:
-    // an unnoticed change here would alter what every user's encoder does.
+    // The exact buffer command line before Phase 4. EncoderDefault must keep reproducing it byte for byte, and the default
+    // may only add the key frame arguments: an unnoticed change here would alter what every user's encoder does.
     private const string BufferSnapshot =
         "-hide_banner -loglevel warning -nostats -fflags +nobuffer+flush_packets -flags low_delay " +
         "-f lavfi -i \"ddagrab=output_idx=0:framerate=60\" " +
@@ -46,6 +46,17 @@ public sealed class LongClipCommandTests
         var args = FFmpegCommandBuilder.Build(Fixed(), @"C:\buf\seg_0_%02d.mp4", segmentOutput: true,
             segmentDurationSec: 5, segmentWrap: 12, audioPipeArgs: new[] { Pipe }, source: TestSources.Output(0));
         Assert.Equal(BufferSnapshot, args);
+    }
+
+    [Fact]
+    public void Buffer_command_line_of_the_default_only_adds_the_key_frames_by_time()
+    {
+        var args = FFmpegCommandBuilder.Build(Fixed(), @"C:\buf\seg_0_%02d.mp4", segmentOutput: true,
+            segmentDurationSec: 5, segmentWrap: 12, audioPipeArgs: new[] { Pipe }, source: TestSources.Output(0),
+            keyframes: KeyframePolicy.Effective(new ReplayBufferSettings()));
+        Assert.Equal(BufferSnapshot
+            .Replace("-b:v 25000000 ", "-b:v 25000000 -force_key_frames \"expr:gte(t,n_forced*5)\" -forced_idr 1 -g 300 ")
+            .Replace("-segment_wrap 12 ", "-segment_wrap 12 -segment_time_delta 0.008333 "), args);
     }
 
     [Fact]

@@ -6,16 +6,15 @@ using WKI_Clipper.Models;
 namespace WKI_Clipper.Services;
 
 /// <summary>
-/// How the buffer's encoder places keyframes. The segment muxer can only cut at a keyframe, so with the
-/// encoder's own GOP the segments drift past their nominal length and a 30-minute window gets fuzzy edges.
-/// Forcing a keyframe at every segment boundary (or a fixed GOP) makes every segment exactly one segment long.
-/// The default stays <see cref="KeyframeMode.EncoderDefault"/> until the measurement
-/// (tools/measure-keyframes.ps1) has shown that a variant costs neither quality nor bitrate.
+/// How the buffer's encoder places keyframes. A segment can only be cut at a keyframe, and the encoders count their own
+/// GOP in pictures (~250), not in seconds: next to a game that leaves the capture 12 of 60 pictures per second, a 5 s
+/// segment became 15-20 s long, clips ended that much before the key press and a short save found no material at all.
+/// Forcing a keyframe at every segment boundary goes by the clock, so a segment stays one segment long at any rate.
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum KeyframeMode
 {
-    /// <summary>No keyframe arguments: today's behaviour, byte-identical command line.</summary>
+    /// <summary>No keyframe arguments: the encoder's own GOP, the buffer's behaviour up to 0.21.0.</summary>
     EncoderDefault,
     /// <summary>A forced IDR frame at every segment boundary.</summary>
     ForcedAtSegmentBoundary,
@@ -31,8 +30,11 @@ public enum KeyframeMode
 
 public static class KeyframePolicy
 {
-    /// <summary>Flipped to the measured winner only after the acceptance run (docs: Phase 4 spec, 8.2).</summary>
-    public const KeyframeMode Default = KeyframeMode.EncoderDefault;
+    /// <summary>
+    /// The winner of tools/measure-keyframes.ps1: bitrate and picture quality are those of the encoder's own GOP, the
+    /// segments are exact.
+    /// </summary>
+    public const KeyframeMode Default = KeyframeMode.ForcedBoundaryWithSegmentGop;
 
     public static KeyframeMode Effective(ReplayBufferSettings rb) => rb.KeyframeModeOverride ?? Default;
 
