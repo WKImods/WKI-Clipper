@@ -143,4 +143,120 @@ public sealed class AutoStorageChoiceTests : IDisposable
         Assert.Contains("X:", Assert.Single(_infos));
         Assert.Equal((LookbackLimit.RamLimit, 300), (_buffer.Status.Reason, _buffer.Status.PossibleSeconds));
     }
+
+    // ---- the way back from a RAM ring that was only taken because the disk was too small ----
+
+    private T Call<T>(string method, params object[] args)
+        => (T)typeof(ReplayBufferService).GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_buffer, args)!;
+
+    private void Set(string field, object? value)
+        => typeof(ReplayBufferService).GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(_buffer, value);
+
+    /// <summary>What StartCore does up to the storage decision: the folder first, then RAM or disk.</summary>
+    private StorageDecision Start(bool cold)
+    {
+        Set("_folderProblem", Call<string?>("PrepareBufferFolder"));
+        return Call<StorageDecision>("DecideStorage", cold);
+    }
+
+    /// <summary>30 minutes wanted, a disk limit of 1 GB: the RAM ring holds 5 of them.</summary>
+    private void ShortRamRing()
+    {
+        _settings.Current.ReplayBuffer.DurationSeconds = 1800;
+        _settings.Current.ReplayBuffer.MaxDiskMB = 1024;
+        var d = Start(cold: true);
+        Assert.Equal((BufferStorageKind.Memory, StorageReason.DiskTooSmall, 300), (d.Kind, d.Reason, d.LookbackSeconds));
+        Assert.True(_buffer.MemoryLimited);
+    }
+
+    /// <summary>The next warm restart records where the settings page says it does.</summary>
+    private void AssertRestartsOn(BufferStorageKind kind)
+    {
+        Assert.Equal(kind, Start(cold: false).Kind);
+        Assert.Equal(kind, _buffer.PlanStorage(_settings.Current.ReplayBuffer.DurationSeconds).Kind);
+    }
+
+    [Fact]
+    public void Raising_the_disk_limit_brings_the_full_length_without_switching_the_buffer_off()
+    {
+        ShortRamRing();
+        _settings.Current.ReplayBuffer.MaxDiskMB = 16384;
+        AssertRestartsOn(BufferStorageKind.Disk);
+        Assert.False(_buffer.MemoryLimited);
+    }
+
+    [Fact]
+    public void Lowering_the_disk_reserve_does_too()
+    {
+        _settings.Current.ReplayBuffer.MinimumFreeDiskMB = 65536;
+        _settings.Current.ReplayBuffer.DurationSeconds = 1800;
+        _settings.Current.ReplayBuffer.MaxDiskMB = 16384;
+        _freeDisk = 64 * GB;
+        Assert.Equal(StorageReason.DiskTooSmall, Start(cold: true).Reason);
+        _settings.Current.ReplayBuffer.MinimumFreeDiskMB = 5120;
+        AssertRestartsOn(BufferStorageKind.Disk);
+    }
+
+    [Fact]
+    public void Another_buffer_folder_does_too()
+    {
+        _settings.Current.ReplayBuffer.DurationSeconds = 1800;
+        _freeDisk = 5 * GB + 310 * MB;
+        Assert.Equal(StorageReason.DiskTooSmall, Start(cold: true).Reason);
+        _settings.Current.Output.BufferFolder = Path.Combine(_dir, "roomy");
+        _freeDisk = 500 * GB;
+        AssertRestartsOn(BufferStorageKind.Disk);
+    }
+
+    [Fact]
+    public void A_limit_that_does_not_help_keeps_the_ram_ring_and_its_footage()
+    {
+        ShortRamRing();
+        var ring = typeof(ReplayBufferService).GetField("_memory", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var before = ring.GetValue(_buffer);
+        _settings.Current.ReplayBuffer.MaxDiskMB = 512;
+        AssertRestartsOn(BufferStorageKind.Memory);
+        Assert.Same(before, ring.GetValue(_buffer));
+        Assert.Single(_infos);   // no second toast
+    }
+
+    [Fact]
+    public void Space_that_became_free_does_not_throw_the_ram_ring_away_at_the_next_alt_tab()
+    {
+        _settings.Current.ReplayBuffer.DurationSeconds = 1800;
+        _freeDisk = 5 * GB + 310 * MB;
+        Assert.Equal(StorageReason.DiskTooSmall, Start(cold: true).Reason);
+        _freeDisk = 500 * GB;
+        Assert.Equal(BufferStorageKind.Memory, Start(cold: false).Kind);
+        Assert.Equal(BufferStorageKind.Disk, Start(cold: true).Kind);   // switched off and on again
+    }
+
+    [Fact]
+    public void A_healthy_disk_ring_stays_on_the_disk_whatever_the_limits_become()
+    {
+        _settings.Current.ReplayBuffer.DurationSeconds = 1800;
+        _settings.Current.ReplayBuffer.MaxDiskMB = 16384;
+        Assert.Equal(BufferStorageKind.Disk, Start(cold: true).Kind);
+        _settings.Current.ReplayBuffer.MaxDiskMB = 1024;
+        _settings.Current.ReplayBuffer.MinimumFreeDiskMB = 10240;
+        Assert.Equal(BufferStorageKind.Disk, Start(cold: false).Kind);
+    }
+
+    [Fact]
+    public void A_ram_ring_that_holds_the_whole_length_is_left_alone_and_the_change_is_not_made_up_for_later()
+    {
+        // The disk was wanted only because of a RAM cut some days ago; the RAM holds all five minutes.
+        _record.WriteLowMemory(DateTime.UtcNow.AddHours(-1));
+        _settings.Current.ReplayBuffer.MaxDiskMB = 512;
+        var d = Start(cold: true);
+        Assert.Equal((BufferStorageKind.Memory, StorageReason.DiskTooSmall, false), (d.Kind, d.Reason, d.Shortened));
+
+        _ram = new RamStatus(48 * GB, 4 * GB);   // no room for a game beside it: a new decision would take the disk
+        _settings.Current.ReplayBuffer.MaxDiskMB = 16384;
+        Assert.Equal(BufferStorageKind.Memory, Start(cold: false).Kind);
+
+        // The low-RAM guard cuts it afterwards: an Alt-Tab is no reason to switch, nothing was changed since.
+        Set("_memoryLimited", true);
+        Assert.Equal(BufferStorageKind.Memory, Start(cold: false).Kind);
+    }
 }

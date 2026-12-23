@@ -99,7 +99,9 @@ public sealed class BufferStatusTextTests
 
         Assert.StartsWith("Auf dem Pufferlaufwerk ist zu wenig Platz", text);
         Assert.Contains("hält 2 min.", text);
-        Assert.EndsWith("Platz schaffen oder „Festplatten-Cache maximal“ erhöhen.", text);
+        Assert.Contains("„Festplatten-Cache maximal“ erhöhen", text);
+        // Freed space alone changes nothing while the buffer runs.
+        Assert.EndsWith("Platz schaffen und den Buffer aus- und wieder einschalten.", text);
         Assert.DoesNotContain("Automatisch", text);
         Assert.DoesNotContain("Nur Festplatte", text);
     }

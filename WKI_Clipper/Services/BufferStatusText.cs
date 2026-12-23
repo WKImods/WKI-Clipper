@@ -66,8 +66,8 @@ internal static class BufferStatusText
         string length = DurationText.Format(d.LookbackSeconds);
         // Only "Automatic" gets here, and it left the disk for lack of space: the advice below would lead back to both.
         if (d.Reason == StorageReason.DiskTooSmall)
-            return L.T($"Auf dem Pufferlaufwerk ist zu wenig Platz, deshalb nutzt der Buffer den Arbeitsspeicher und hält {length}. Für die volle Länge Platz schaffen oder „Festplatten-Cache maximal“ erhöhen.",
-                       $"The buffer drive has too little space, so the buffer uses the RAM and keeps {length}. For the full length, free some space or raise “Maximum disk cache”.");
+            return L.T($"Auf dem Pufferlaufwerk ist zu wenig Platz, deshalb nutzt der Buffer den Arbeitsspeicher und hält {length}. Für die volle Länge „Festplatten-Cache maximal“ erhöhen oder Platz schaffen und den Buffer aus- und wieder einschalten.",
+                       $"The buffer drive has too little space, so the buffer uses the RAM and keeps {length}. For the full length, raise “Maximum disk cache”, or free some space and turn the buffer off and on again.");
         // MemoryChosen on a shortened ring = the budget of the settings; LowMemory = the free RAM.
         string head = d.Reason == StorageReason.MemoryChosen
             ? L.T($"Das Arbeitsspeicher-Limit ({DiskPlan.FormatBytes(d.BudgetBytes)}) begrenzt den Rückblick auf {length}.",

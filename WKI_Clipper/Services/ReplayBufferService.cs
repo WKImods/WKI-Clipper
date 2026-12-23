@@ -158,6 +158,9 @@ public sealed class ReplayBufferService : IDisposable
     // settings keeps the store, so an Alt-Tab never flips RAM/disk and starts the lookback over.
     private StorageDecision? _storage;
     private string? _storageKey;
+    // The disk settings the last storage decision saw. Not part of _storageKey: only a RAM ring that is short because of the
+    // disk is decided anew when they change - a healthy disk ring would lose its lookback over a lowered limit.
+    private (int MaxDiskMB, int MinimumFreeDiskMB, string Folder) _storageDisk;
     private volatile int _memoryCapSeconds;
     private volatile bool _memoryLimited;
     private volatile LimitCause? _memoryCause;
@@ -1331,9 +1334,10 @@ public sealed class ReplayBufferService : IDisposable
     /// RAM or disk for the next run. A cold start or changed settings decide anew. A warm restart with the same settings
     /// (Alt-Tab, window resize, a manual recording) keeps the previous decision AS IT IS: never a shorter RAM ring, never a
     /// switch from RAM to disk - that would throw the lookback away, and memory pressure is the low-RAM guard's job
-    /// (<see cref="GuardMemory"/>). Switching stores starts a fresh lookback: RAM segments and mp4 files are different
-    /// containers and are never joined into one clip, so the old footage is released (RAM) or left to the prune (disk) -
-    /// documented loss. Assumes _lifecycleLock is held.
+    /// (<see cref="GuardMemory"/>). The one exception: a RAM ring that is short because the disk was too small, once the user
+    /// changed the disk limits or picked another folder - the settings page promises that this helps. Switching stores starts
+    /// a fresh lookback: RAM segments and mp4 files are different containers and are never joined into one clip, so the old
+    /// footage is released (RAM) or left to the prune (disk) - documented loss. Assumes _lifecycleLock is held.
     /// </summary>
     private StorageDecision DecideStorage(bool coldStart)
     {
@@ -1345,9 +1349,17 @@ public sealed class ReplayBufferService : IDisposable
         int tracks = ExpectedAudioTracks(s);
         string key = string.Join("|", rb.StorageMode, rb.MaxMemoryMB, lookback, seg, s.Video.Codec, video, tracks);
 
+        // StartCore has just resolved the folder. Taken over even when the decision stays: a change is answered now or never,
+        // not by a switch at some later Alt-Tab.
+        var disk = (rb.MaxDiskMB, rb.MinimumFreeDiskMB, _bufferDir);
+        bool diskChanged = _storageDisk != disk;
+        _storageDisk = disk;
+
         var previous = _storage;
+        bool shortForTheDisk = previous?.Reason == StorageReason.DiskTooSmall && _memoryLimited;
         bool keep = !coldStart && previous is not null && _storageKey == key
-                    && (previous.Kind == BufferStorageKind.Disk || _memory is not null);
+                    && (previous.Kind == BufferStorageKind.Disk || _memory is not null)
+                    && !(shortForTheDisk && diskChanged);
         if (keep)
         {
             _storageKey = key;
