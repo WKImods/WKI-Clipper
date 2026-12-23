@@ -13,8 +13,9 @@ namespace WKI_Clipper.Services;
 /// <see cref="WaitMs"/> milliseconds runs its action from here instead.
 /// <para>
 /// What this class promises: a key goes no further than the comparison with the registered combinations. Nothing is logged, stored or
-/// kept as a history. The only state is which modifier keys and which <b>registered</b> keys are down right now. It is the keyboard
-/// only, it only listens (no hook, nothing is taken away from the game), and it is silent whenever the hotkeys are off.
+/// kept as a history. The only state is which modifier keys and which <b>registered</b> keys are down right now, and which hotkeys
+/// Windows has reported without a key record so far; the next hotkey drops what is older than a minute. It is the keyboard only, it only
+/// listens (no hook, nothing is taken away from the game), and it is silent whenever the hotkeys are off.
 /// </para>
 /// <para>
 /// The mouse-patterns design (section 5) keeps raw input out of the main process. This is a deliberate exception: the helper process
@@ -38,6 +39,12 @@ internal sealed class HotkeyFallback : IDisposable
     /// the key-up in between went to a window that shares nothing (lock screen, administrator prompt).
     /// </summary>
     internal const int RepeatGapMs = 1500;
+
+    /// <summary>
+    /// When the missing signal of a press is given up. By age and generously: while the UI thread hangs, several presses pile up and all
+    /// their WM_HOTKEY are read before the first key record.
+    /// </summary>
+    internal const int ForgetMs = 60_000;
 
     private const HotkeyModifier AllModifiers = HotkeyModifier.Alt | HotkeyModifier.Control | HotkeyModifier.Shift | HotkeyModifier.Win;
 
@@ -76,6 +83,9 @@ internal sealed class HotkeyFallback : IDisposable
 
     /// <summary>How many registered keys are down (tests: other keys must leave no trace).</summary>
     internal int HeldKeyCount => _heldKeys.Count;
+
+    /// <summary>How many hotkeys still lack their key record (tests: this must not become a history).</summary>
+    internal int UnpairedCount => _answered.Count;
 
     // All times are milliseconds of GetTickCount, the clock of GetMessageTime. It wraps around, so only differences mean anything.
 
@@ -139,12 +149,15 @@ internal sealed class HotkeyFallback : IDisposable
         }
         else
         {
-            _answered.RemoveAll(a => !SamePress(a.At, at));   // their key records never came: an elevated window keeps those
+            _answered.RemoveAll(a => Distance(a.At, at) > ForgetMs);   // their key records never came: an elevated window keeps those
             _answered.Add((key, at));
         }
     }
 
-    private static bool SamePress(int a, int b) => Math.Abs((long)unchecked(a - b)) < WaitMs;
+    private static bool SamePress(int a, int b) => Distance(a, b) < WaitMs;
+
+    /// <summary>Across the wrap-around, and in either direction: messages are not always read in the order of their times.</summary>
+    private static long Distance(int a, int b) => Math.Abs((long)unchecked(a - b));
 
     private void OnWaitOver(WaitingPress press)
     {

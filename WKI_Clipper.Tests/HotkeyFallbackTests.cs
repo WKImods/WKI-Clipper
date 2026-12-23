@@ -52,7 +52,17 @@ public class HotkeyFallbackTests
             Fallback.OnKey(vk, Scan(vk), extended, up: true, at ?? Now);
         }
 
-        public void Hotkey(uint vk) => Fallback.OnHotkey(vk, Now);
+        /// <summary>WM_HOTKEY; its action runs like in HotkeyService.</summary>
+        public void Hotkey(uint vk, int? at = null)
+        {
+            Fallback.OnHotkey(vk, at ?? Now);
+            RunByWindows++;
+        }
+
+        public int RunByWindows;
+
+        /// <summary>What the user gets, whichever way it came.</summary>
+        public int Actions => Fired.Count + RunByWindows;
 
         public void Tap(uint vk) { Down(vk); Up(vk); }
 
@@ -146,6 +156,71 @@ public class HotkeyFallbackTests
         Assert.Empty(rig.Fired);
     }
 
+    [Theory]
+    [InlineData(60)]
+    [InlineData(149)]
+    [InlineData(150)]
+    [InlineData(300)]
+    [InlineData(5000)]
+    public void Two_presses_that_pile_up_while_the_UI_thread_hangs_are_two_actions(int apart)
+    {
+        using var rig = Defaults();
+
+        int first = rig.Now, second = unchecked(first + apart);
+        rig.Wait(apart + 500);
+        rig.Hotkey(F9, at: first);    // Windows hands both WM_HOTKEY out before any key record
+        rig.Hotkey(F9, at: second);
+        rig.Down(F9, at: first);
+        rig.Up(F9, at: first + 40);
+        rig.Down(F9, at: second);
+        rig.Up(F9, at: second + 40);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Fact]
+    public void The_save_key_pressed_while_the_overlay_still_opens_does_not_close_the_overlay_again()
+    {
+        using var rig = Defaults();
+
+        rig.Down(Ctrl);
+        rig.Down(Alt);
+        int overlay = rig.Now, save = unchecked(overlay + 500);
+        rig.Hotkey(G, at: overlay);   // the board opens and blocks the UI thread for a second
+        rig.Wait(1000);
+        rig.Hotkey(F9, at: save);
+        rig.Down(G, at: overlay);
+        rig.Up(G, at: overlay + 80);
+        rig.Up(Alt, at: overlay + 90);
+        rig.Up(Ctrl, at: overlay + 100);
+        rig.Down(F9, at: save);
+        rig.Up(F9, at: save + 80);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Theory]
+    [InlineData(-20)]                 // the stamp of the second message is a little older than the first one
+    [InlineData(20)]
+    public void An_unanswered_hotkey_of_another_key_does_not_cost_an_answer_whatever_the_clock_does(int step)
+    {
+        using var rig = Defaults();
+
+        rig.Wait(499);                // one millisecond before the clock wraps around
+        int first = rig.Now, second = unchecked(first + step);
+        rig.Hotkey(F9, at: first);
+        rig.Hotkey(F10, at: second);
+        rig.Down(F9, at: first);
+        rig.Down(F10, at: second);
+        rig.Settle();
+
+        Assert.Empty(rig.Fired);
+    }
+
     [Fact]
     public void Repeats_read_late_are_still_repeats()
     {
@@ -173,6 +248,19 @@ public class HotkeyFallbackTests
         rig.Settle();
 
         Assert.Equal(new[] { "SaveReplay" }, rig.Fired);
+    }
+
+    [Fact]
+    public void Hotkeys_reported_without_a_key_record_do_not_become_a_history()
+    {
+        using var rig = Defaults();
+
+        for (int i = 0; i < 10; i++) { rig.Hotkey(F9); rig.Wait(10_000); }
+        Assert.InRange(rig.Fallback.UnpairedCount, 1, 7);
+        rig.Wait(60_000);
+        rig.Hotkey(F9);
+
+        Assert.Equal(1, rig.Fallback.UnpairedCount);
     }
 
     [Fact]
