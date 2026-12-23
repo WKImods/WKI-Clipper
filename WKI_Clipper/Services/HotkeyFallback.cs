@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using WKI_Clipper.Models;
 
@@ -13,9 +14,9 @@ namespace WKI_Clipper.Services;
 /// <see cref="WaitMs"/> milliseconds runs its action from here instead.
 /// <para>
 /// What this class promises: a key goes no further than the comparison with the registered combinations. Nothing is logged, stored or
-/// kept as a history. The only state is which modifier keys and which <b>registered</b> keys are down right now, and which hotkeys
-/// Windows has reported without a key record so far; the next hotkey drops what is older than a minute. It is the keyboard only, it only
-/// listens (no hook, nothing is taken away from the game), and it is silent whenever the hotkeys are off.
+/// kept as a history. The only state is which modifier keys and which <b>registered</b> keys are down right now, and the presses of
+/// registered combinations that still lack one of their two signals; the next such press drops what is older than a minute. It is the
+/// keyboard only, it only listens (no hook, nothing is taken away from the game), and it is silent whenever the hotkeys are off.
 /// </para>
 /// <para>
 /// The mouse-patterns design (section 5) keeps raw input out of the main process. This is a deliberate exception: the helper process
@@ -28,11 +29,24 @@ namespace WKI_Clipper.Services;
 /// judge differently must not run a second action. "Close together" is measured with the time Windows stamps on both messages: the
 /// action itself may keep the UI thread busy before it gets to read the key record. UI thread only; the timer goes through <c>post</c>.
 /// </para>
+/// <para>
+/// A WM_HOTKEY that comes after its press has run from here is swallowed. It may as well be a new press whose key record is still to
+/// come; then that record runs the action, <see cref="WaitMs"/> late, but neither twice nor not at all.
+/// </para>
 /// </summary>
 internal sealed class HotkeyFallback : IDisposable
 {
-    /// <summary>How long WM_HOTKEY may take, and how far the two signals of one press may lie apart. They leave Windows in the same moment.</summary>
+    /// <summary>
+    /// How long a press waits for WM_HOTKEY before it runs from here: usually both signals leave Windows in the same moment. WM_HOTKEY
+    /// is not stamped earlier than this before its key record either.
+    /// </summary>
     internal const int WaitMs = 150;
+
+    /// <summary>
+    /// How much later than its key record WM_HOTKEY may be stamped and still mean the same press. Another program's keyboard hook can
+    /// hold a key up, and Windows allows it a second at most (LowLevelHooksTimeout).
+    /// </summary>
+    internal const int LateMs = 1000;
 
     /// <summary>
     /// A held key repeats, at the latest after the longest delay Windows offers (1 s). A key-down after a longer silence is a new press:
@@ -48,12 +62,13 @@ internal sealed class HotkeyFallback : IDisposable
 
     private const HotkeyModifier AllModifiers = HotkeyModifier.Alt | HotkeyModifier.Control | HotkeyModifier.Shift | HotkeyModifier.Win;
 
-    private sealed class WaitingPress
+    private sealed class Press
     {
         public required uint Key;
         public required string Action;
         public required int At;
         public ITimer? Timer;
+        public bool Ran;   // from here, after the wait
     }
 
     private readonly Action<string> _fire;
@@ -66,7 +81,7 @@ internal sealed class HotkeyFallback : IDisposable
     private readonly HashSet<uint> _boundKeys = new();
     private readonly Dictionary<(uint Vk, uint MakeCode, bool Extended), HotkeyModifier> _heldModifiers = new();   // left and right count separately
     private readonly Dictionary<uint, int> _heldKeys = new();        // registered keys only; when the last key-down came
-    private readonly List<WaitingPress> _waiting = new();            // key record seen, WM_HOTKEY not (yet)
+    private readonly List<Press> _presses = new();                   // key record seen, WM_HOTKEY not (yet)
     private readonly List<(uint Key, int At)> _answered = new();     // WM_HOTKEY seen, key record not (yet)
 
     /// <param name="fire">Runs an action. UI thread.</param>
@@ -84,8 +99,8 @@ internal sealed class HotkeyFallback : IDisposable
     /// <summary>How many registered keys are down (tests: other keys must leave no trace).</summary>
     internal int HeldKeyCount => _heldKeys.Count;
 
-    /// <summary>How many hotkeys still lack their key record (tests: this must not become a history).</summary>
-    internal int UnpairedCount => _answered.Count;
+    /// <summary>How many presses still lack one of their signals (tests: this must not become a history).</summary>
+    internal int UnpairedCount => _answered.Count + _presses.Count;
 
     // All times are milliseconds of GetTickCount, the clock of GetMessageTime. It wraps around, so only differences mean anything.
 
@@ -97,14 +112,17 @@ internal sealed class HotkeyFallback : IDisposable
         if (_boundKeys.Add(key) && _isKeyDown(key)) _heldKeys[key] = now;
     }
 
-    /// <summary>The hotkeys went off. A press Windows already answered is remembered: registering again right away must not run it twice.</summary>
+    /// <summary>
+    /// The hotkeys went off, and a press that still waits goes with them. One that has already run, by WM_HOTKEY or from here, is
+    /// remembered: registering again right away must not run it twice when its other signal comes.
+    /// </summary>
     public void Clear()
     {
         _bindings.Clear();
         _boundKeys.Clear();
         _heldKeys.Clear();
-        foreach (var press in _waiting) press.Timer?.Dispose();
-        _waiting.Clear();
+        foreach (var press in _presses) press.Timer?.Dispose();
+        _presses.RemoveAll(p => !p.Ran);
     }
 
     /// <summary>One keyboard record. Injected keys count like any other, because RegisterHotKey does not tell them apart either.</summary>
@@ -129,45 +147,60 @@ internal sealed class HotkeyFallback : IDisposable
 
         bool repeat = _heldKeys.TryGetValue(key, out int last) && unchecked(at - last) < RepeatGapMs;
         _heldKeys[key] = at;
-        if (repeat || TakeAnswer(key, at)) return;
-        if (!_bindings.TryGetValue((key, ModifiersFor(key)), out var action)) return;
+        if (repeat || !_bindings.TryGetValue((key, ModifiersFor(key)), out var action)) return;
+        if (TakeAnswer(key, at)) return;   // only now: a typed G must not use up the answer to the Ctrl+Alt+G after it
 
-        var press = new WaitingPress { Key = key, Action = action, At = at };
-        _waiting.Add(press);
+        Forget(at);
+        var press = new Press { Key = key, Action = action, At = at };
+        _presses.Add(press);
         press.Timer = _time.CreateTimer(_ => _post(() => OnWaitOver(press)), null, TimeSpan.FromMilliseconds(WaitMs), Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>WM_HOTKEY arrived for this key: Windows handles the press, whether its key record was here already or is still to come.</summary>
     /// <param name="at">The time of its message.</param>
-    public void OnHotkey(uint key, int at)
+    /// <returns>False when the press has already run from here: WM_HOTKEY is only late, and its action must not run again.</returns>
+    public bool OnHotkey(uint key, int at)
     {
-        int i = _waiting.FindIndex(p => p.Key == key && SamePress(p.At, at));
-        if (i >= 0)
+        var candidates = _presses.FindAll(p => p.Key == key && SamePress(p.At, at));
+        if (candidates.Count == 0)
         {
-            _waiting[i].Timer?.Dispose();
-            _waiting.RemoveAt(i);
-        }
-        else
-        {
-            _answered.RemoveAll(a => Distance(a.At, at) > ForgetMs);   // their key records never came: an elevated window keeps those
+            Forget(at);
             _answered.Add((key, at));
+            return true;
         }
+
+        var press = candidates.MinBy(p => Distance(p.At, at))!;
+        // WM_HOTKEYs come in the order of the presses, so one still to come belongs to the later press: an older entry that stays open
+        // goes on with the later time. With its own, the second of two quick presses reported 900 ms late would find nothing and run again.
+        candidates.MinBy(p => unchecked(p.At - at))!.At = press.At;
+        press.Timer?.Dispose();
+        _presses.Remove(press);
+        return !press.Ran;
     }
 
-    private static bool SamePress(int a, int b) => Distance(a, b) < WaitMs;
+    private static bool SamePress(int keyAt, int hotkeyAt) => unchecked(hotkeyAt - keyAt) is > -WaitMs and <= LateMs;
 
     /// <summary>Across the wrap-around, and in either direction: messages are not always read in the order of their times.</summary>
     private static long Distance(int a, int b) => Math.Abs((long)unchecked(a - b));
 
-    private void OnWaitOver(WaitingPress press)
+    /// <summary>Their other signal never came: a game that owns the keyboard keeps WM_HOTKEY, an elevated window the key record.</summary>
+    private void Forget(int now)
+    {
+        _answered.RemoveAll(a => Distance(a.At, now) > ForgetMs);
+        _presses.RemoveAll(p => p.Ran && Distance(p.At, now) > ForgetMs);
+    }
+
+    private void OnWaitOver(Press press)
     {
         press.Timer?.Dispose();
-        if (_waiting.Remove(press)) _fire(press.Action);   // not in the list any more: answered or switched off meanwhile
+        if (!_presses.Contains(press)) return;   // answered or switched off meanwhile
+        press.Ran = true;                        // before the action: a dialog it opens may already read the late WM_HOTKEY
+        _fire(press.Action);
     }
 
     private bool TakeAnswer(uint key, int at)
     {
-        int i = _answered.FindIndex(a => a.Key == key && SamePress(a.At, at));
+        int i = _answered.FindIndex(a => a.Key == key && SamePress(at, a.At));   // the oldest one, for the same reason as in OnHotkey
         if (i < 0) return false;
         _answered.RemoveAt(i);
         return true;

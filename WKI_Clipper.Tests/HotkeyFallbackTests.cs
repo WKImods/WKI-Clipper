@@ -30,7 +30,7 @@ public class HotkeyFallbackTests
         public Rig(params (string Action, HotkeyModifier Mods, uint Key)[] registered)
         {
             _start = Time.GetTimestamp() / TimeSpan.TicksPerMillisecond;
-            Fallback = new HotkeyFallback(Fired.Add, vk => WindowsKeyStateIsLive && WindowsSeesDown.Contains(vk), () => NumLock, run => run(), Time);
+            Fallback = new HotkeyFallback(action => { Fired.Add(action); OnFired?.Invoke(); }, vk => WindowsKeyStateIsLive && WindowsSeesDown.Contains(vk), () => NumLock, run => run(), Time);
             foreach (var (action, mods, key) in registered) Fallback.Add(action, mods, key, Now);
         }
 
@@ -55,11 +55,13 @@ public class HotkeyFallbackTests
         /// <summary>WM_HOTKEY; its action runs like in HotkeyService.</summary>
         public void Hotkey(uint vk, int? at = null)
         {
-            Fallback.OnHotkey(vk, at ?? Now);
-            RunByWindows++;
+            if (Fallback.OnHotkey(vk, at ?? Now)) RunByWindows++;
         }
 
         public int RunByWindows;
+
+        /// <summary>What the action does while it runs.</summary>
+        public Action? OnFired;
 
         /// <summary>What the user gets, whichever way it came.</summary>
         public int Actions => Fired.Count + RunByWindows;
@@ -203,6 +205,26 @@ public class HotkeyFallbackTests
         Assert.Equal(2, rig.Actions);
     }
 
+    [Fact]
+    public void A_typed_letter_does_not_use_up_the_answer_to_the_hotkey_with_the_same_key()
+    {
+        using var rig = Defaults();
+        rig.WindowsKeyStateIsLive = false;   // everything is released again when the records are read
+
+        int typed = rig.Now, chord = unchecked(typed + 500);
+        rig.Wait(1000);               // the UI thread hangs
+        rig.Hotkey(G, at: chord);
+        rig.Down(G, at: typed);
+        rig.Up(G, at: typed + 60);
+        rig.Down(Ctrl, at: chord - 40);
+        rig.Down(Alt, at: chord - 20);
+        rig.Down(G, at: chord);
+        rig.Up(G, at: chord + 60);
+        rig.Settle();
+
+        Assert.Equal(1, rig.Actions);
+    }
+
     [Theory]
     [InlineData(-20)]                 // the stamp of the second message is a little older than the first one
     [InlineData(20)]
@@ -261,6 +283,167 @@ public class HotkeyFallbackTests
         rig.Hotkey(F9);
 
         Assert.Equal(1, rig.Fallback.UnpairedCount);
+    }
+
+    [Theory]
+    [InlineData(140)]
+    [InlineData(160)]
+    [InlineData(300)]
+    [InlineData(900)]
+    [InlineData(1000)]
+    public void A_hotkey_Windows_reports_late_is_still_the_same_press(int delay)
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Wait(delay);
+        rig.Hotkey(F9);
+        rig.Settle();
+        Assert.Equal(1, rig.Actions);
+
+        rig.Tap(F9);                  // and the late one is gone with it
+        rig.Hotkey(F9);
+        rig.Settle();
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Theory]
+    [InlineData(160)]
+    [InlineData(900)]
+    public void A_late_hotkey_is_recognised_as_well_when_the_UI_thread_reads_it_first(int delay)
+    {
+        using var rig = Defaults();
+
+        int pressed = rig.Now;
+        rig.Wait(delay + 200);
+        rig.Hotkey(F9, at: pressed + delay);
+        rig.Down(F9, at: pressed);
+        rig.Up(F9, at: pressed + 80);
+        rig.Settle();
+
+        Assert.Equal(1, rig.Actions);
+    }
+
+    [Fact]
+    public void A_hotkey_that_comes_while_the_action_already_runs_from_here_is_the_same_press()
+    {
+        using var rig = Defaults();
+        rig.OnFired = () => { rig.OnFired = null; rig.Hotkey(F9); };   // the action opens a dialog, which reads the messages meanwhile
+
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(1, rig.Actions);
+    }
+
+    [Fact]
+    public void A_press_long_after_one_that_ran_from_here_is_not_swallowed()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Wait(1001);
+        rig.Hotkey(F9);               // over an elevated window: no key record
+
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Fact]
+    public void A_late_hotkey_swallows_nothing_of_another_key()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Settle();
+        rig.Hotkey(F10);
+        rig.Tap(F10);
+        rig.Settle();
+
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Fact]
+    public void Two_quick_presses_are_two_actions_when_the_first_one_ran_from_here_and_Windows_reports_the_second()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);                  // the game is still in front: Windows never reports this one
+        rig.Wait(200);
+        rig.Tap(F9);
+        rig.Hotkey(F9);
+        Assert.Equal(2, rig.Actions); // the second belongs to its own key record and runs at once
+        rig.Settle();
+
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Fact]
+    public void The_second_of_two_quick_presses_runs_a_moment_later_when_its_hotkey_is_read_before_its_key_record()
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Wait(200);
+        rig.Hotkey(F9);               // could be the first press, reported late
+        Assert.Equal(1, rig.Actions);
+        rig.Tap(F9);
+        rig.Settle();
+
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Theory]
+    [InlineData(60, 140)]
+    [InlineData(60, 300)]
+    [InlineData(200, 160)]
+    [InlineData(200, 300)]
+    [InlineData(200, 900)]
+    [InlineData(400, 900)]
+    [InlineData(500, 600)]            // the first hotkey comes right after the second press, the second one more than a second after the first press
+    [InlineData(600, 650)]
+    [InlineData(800, 1000)]
+    public void Two_quick_presses_that_Windows_reports_late_are_two_actions(int apart, int delay)
+    {
+        using var rig = Defaults();
+
+        var steps = new List<(int At, Action Do)>
+        {
+            (0, () => rig.Tap(F9)), (apart, () => rig.Tap(F9)), (delay, () => rig.Hotkey(F9)), (apart + delay, () => rig.Hotkey(F9))
+        };
+        steps.Sort((a, b) => a.At.CompareTo(b.At));
+        int now = 0;
+        foreach (var (at, step) in steps) { rig.Wait(at - now); now = at; step(); }
+        rig.Settle();
+
+        Assert.Equal(2, rig.Actions);
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(600)]
+    public void Registering_again_after_the_action_ran_from_here_does_not_run_it_twice(int offFor)
+    {
+        using var rig = Defaults();
+
+        rig.Tap(F9);
+        rig.Wait(160);
+        rig.Fallback.Clear();
+        rig.Wait(offFor);
+        rig.Fallback.Add("SaveReplay", HotkeyModifier.None, F9, rig.Now);
+        rig.Hotkey(F9);
+        rig.Settle();
+
+        Assert.Equal(1, rig.Actions);
+    }
+
+    [Fact]
+    public void Presses_that_ran_from_here_do_not_become_a_history()
+    {
+        using var rig = Defaults();
+
+        for (int i = 0; i < 10; i++) { rig.Tap(F9); rig.Wait(10_000); }
+
+        Assert.InRange(rig.Fallback.UnpairedCount, 1, 7);
     }
 
     [Fact]
