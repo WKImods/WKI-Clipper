@@ -75,8 +75,9 @@ public sealed class RecordingFeaturesTests
     }
 
     private const string Scale1440p =
-        "-vf \"hwdownload,format=bgra,scale=2560:1440:force_original_aspect_ratio=decrease," +
-        "pad=2560:1440:(ow-iw)/2:(oh-ih)/2:black,setsar=1\" ";
+        "-vf \"hwdownload,format=bgra,scale=2560:1440:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,format=nv12," +
+        "pad=2560:1440:(ow-iw)/2:(oh-ih)/2:black,setsar=1," +
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709\" ";
 
     [Fact]
     public void Native_bitrate_uses_the_source_size_not_a_screen_index()

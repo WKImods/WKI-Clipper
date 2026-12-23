@@ -26,15 +26,16 @@ public sealed class LongClipCommandTests
     private const string RealPictureTimes =
         "-fps_mode vfr -bsf:v setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_PTS,PTS),NEXT_PTS-PTS,DURATION)' ";
 
-    // The exact buffer command line before Phase 4. EncoderDefault must keep reproducing it byte for byte, and the default
+    // The exact buffer command line before Phase 4, with the colour conversion added in 0.21.1. EncoderDefault must keep reproducing it byte for byte, and the default
     // may only add the key frame arguments: an unnoticed change here would alter what every user's encoder does.
     private const string BufferSnapshot =
         "-hide_banner -loglevel warning -nostats -fflags +nobuffer+flush_packets -flags low_delay " +
         "-f lavfi -i \"ddagrab=output_idx=0:framerate=60\" " +
         Pipe + " " +
         "-map 0:v -map 1:a " +
-        "-vf \"hwdownload,format=bgra,scale=2560:1440:force_original_aspect_ratio=decrease," +
-        "pad=2560:1440:(ow-iw)/2:(oh-ih)/2:black,setsar=1\" " +
+        "-vf \"hwdownload,format=bgra,scale=2560:1440:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,format=nv12," +
+        "pad=2560:1440:(ow-iw)/2:(oh-ih)/2:black,setsar=1," +
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709\" " +
         "-c:v h264_amf -quality balanced -rc cbr -b:v 25000000 " +
         "-c:a aac -b:a 192k " +
         "-f segment " + RealPictureTimes + "-segment_time 5 -segment_wrap 12 -reset_timestamps 1 -segment_format mp4 " +

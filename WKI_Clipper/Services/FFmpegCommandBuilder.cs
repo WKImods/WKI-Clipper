@@ -72,7 +72,6 @@ public static class FFmpegCommandBuilder
 
         bool rawInput = !string.IsNullOrWhiteSpace(videoInputArgs);
         var (targetW, targetH) = GetResolution(settings.Video.Resolution);
-        bool needScale = targetW > 0 && targetH > 0;
         // Keyframe arguments only ever apply to the segmented buffer; "" for the encoder default.
         string keyframeArgs = segmentOutput
             ? KeyframePolicy.EncoderArgs(settings.Video.Codec, settings.Video.Framerate, segmentDurationSec, keyframes)
@@ -192,37 +191,21 @@ public static class FFmpegCommandBuilder
         bool isQsv   = codec.Contains("qsv");
         bool isHwAccel = IsHardwareEncoder(codec);
 
-        // Build the video filter chain. ddagrab → hwdownload → optional scale+pad
-        // (preserves aspect ratio: scales to fit then letterboxes / pillarboxes
-        // with black bars, so a 21:9 ultrawide capture lands in a 16:9 clip
-        // without cropping).
-        string scaleFilter = needScale
-            ? $",scale={targetW}:{targetH}:force_original_aspect_ratio=decrease," +
-              $"pad={targetW}:{targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
-            : "";
+        // vsrc_amf already produces AMF surfaces the encoder takes as they are. A filter
+        // here would drag the frame back through system memory and undo the whole point,
+        // so that chain stays empty.
+        if (!amfNativeCapture)
+        {
+            // ddagrab → D3D11 textures. AMF/NVENC/QSV can't consume D3D11
+            // textures directly (SubmitInput error 18 — re-confirmed on ffmpeg 8.1,
+            // and hwmap to an AMF device fails too), so hwdownload is required.
+            // Rawvideo frames are already BGRA in system memory — no hwdownload.
+            sb.Append("-vf \"").Append(rawInput ? "" : "hwdownload,format=bgra,")
+              .Append(PictureFilters(codec, targetW, targetH)).Append("\" ");
+        }
 
         if (isHwAccel)
         {
-            if (amfNativeCapture)
-            {
-                // vsrc_amf already produces AMF surfaces the encoder takes as they are.
-                // Any filter here would drag the frame back through system memory and
-                // undo the whole point, so the chain stays empty.
-            }
-            else if (rawInput)
-            {
-                // Rawvideo frames are already BGRA in system memory — no hwdownload.
-                if (needScale) sb.Append("-vf \"").Append(scaleFilter.TrimStart(',')).Append("\" ");
-            }
-            else
-            {
-                // ddagrab → D3D11 textures. AMF/NVENC/QSV can't consume D3D11
-                // textures directly (SubmitInput error 18 — re-confirmed on ffmpeg 8.1,
-                // and hwmap to an AMF device fails too), so hwdownload is required.
-                // CPU scale/pad is skipped when resolution is Native.
-                sb.Append("-vf \"hwdownload,format=bgra").Append(scaleFilter).Append("\" ");
-            }
-
             sb.Append("-c:v ").Append(codec).Append(' ');
             if (isAmf)
             {
@@ -242,10 +225,6 @@ public static class FFmpegCommandBuilder
         else
         {
             // CPU encoder (libx264 / libx265)
-            if (rawInput)
-                sb.Append("-vf \"").Append(needScale ? scaleFilter.TrimStart(',') + "," : "").Append("format=yuv420p\" ");
-            else
-                sb.Append("-vf \"hwdownload,format=bgra").Append(scaleFilter).Append(",format=yuv420p\" ");
             sb.Append("-c:v ").Append(codec).Append(' ');
             // tune zerolatency = no lookahead, no B-frames → no 670 ms encoder queue.
             sb.Append("-preset veryfast -tune zerolatency ");
@@ -277,6 +256,30 @@ public static class FFmpegCommandBuilder
         }
 
         return sb.ToString();
+    }
+
+    // Every recording (vsrc_amf aside) is BT.709 with limited range, and says so. Left alone, the encoder or ffmpeg's automatic
+    // conversion chooses matrix and range from the labels of the captured pictures, and those are RGB (ddagrab) or missing
+    // (WGC): hevc_amf, and h264_amf for a window, wrote limited values labelled as full range - black (0,0,0) played back as
+    // (16,16,16) - and libx264 wrote BT.601 without a label for a window, which players take for BT.709.
+    private const string ToBt709 = "out_color_matrix=bt709:out_range=tv";
+    private const string Bt709Label = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+    /// <summary>
+    /// The filters from the captured BGRA picture to what the encoder gets. With a preset (size > 0) the picture is scaled to
+    /// fit and gets black bars, so a 21:9 ultrawide lands in a 16:9 clip without cropping. Converting to the encoder's format
+    /// in the same step costs less than half the CPU time of scaling BGRA (3440x1440 to 1080p: 18 instead of 54 ms per picture).
+    /// </summary>
+    private static string PictureFilters(string codec, int width, int height)
+    {
+        string format = "format=" + (IsHardwareEncoder(codec) ? "nv12" : "yuv420p");
+        if (width > 0 && height > 0)
+            return $"scale={width}:{height}:force_original_aspect_ratio=decrease:{ToBt709},{format}," +
+                   $"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,{Bt709Label}";
+
+        // At native size there is nothing to save. AMF converts BGRA on its own and goes by the label of the pictures, so the
+        // label is enough: 6 instead of 19 ms per picture. What NVENC and QSV do with BGRA is not known well enough for that.
+        return codec.Contains("amf") ? Bt709Label : $"scale={ToBt709},{format},{Bt709Label}";
     }
 
     private static bool IsHardwareEncoder(string codec)
