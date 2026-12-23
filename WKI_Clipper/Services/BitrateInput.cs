@@ -21,11 +21,19 @@ internal static class BitrateInput
         return true;
     }
 
+    // Whole numbers from 1 Mbps; below, one decimal (cut, not rounded) so the smallest rates do not read as 0.
+    private static string Mbps(int bps)
+    {
+        if (bps >= 1_000_000) return (bps / 1_000_000).ToString(CultureInfo.InvariantCulture);
+        string tenths = (bps / 100_000 / 10.0).ToString("0.0", CultureInfo.InvariantCulture);
+        return L.T(tenths.Replace('.', ','), tenths);
+    }
+
     /// <summary>What the recording will really use; "Native" scales with the monitor being captured.</summary>
     internal static string Hint(AppSettings settings, CaptureSource? source, bool clamped)
     {
         var v = settings.Video;
-        int mbps = FFmpegCommandBuilder.EffectiveBitrate(settings, source) / 1_000_000;
+        string mbps = Mbps(FFmpegCommandBuilder.EffectiveBitrate(settings, source));
         if (v.Quality == QualityPreset.Custom)
         {
             string manual = L.T($"Manuell: {mbps} Mbps", $"Manual: {mbps} Mbps");

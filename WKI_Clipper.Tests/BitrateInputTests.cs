@@ -60,6 +60,21 @@ public sealed class BitrateInputTests
         Assert.Contains("Monitorgröße", hint);
     }
 
+    [Theory]
+    [InlineData(100_000, "0,1", "0.1")]
+    [InlineData(999_999, "0,9", "0.9")]
+    [InlineData(1_000_000, "1", "1")]
+    public void A_bitrate_below_one_mbps_is_not_shown_as_zero(int bps, string german, string english)
+    {
+        var s = new AppSettings();
+        s.Video.Quality = QualityPreset.Custom;
+        s.Video.Bitrate = bps;
+
+        Assert.Equal($"Manuell: {german} Mbps", BitrateInput.Hint(s, null, clamped: false));
+        using var _ = TestLanguage.English();
+        Assert.Equal($"Manual: {english} Mbps", BitrateInput.Hint(s, null, clamped: false));
+    }
+
     [Fact]
     public void A_clamped_manual_value_names_the_allowed_range_in_both_languages()
     {
