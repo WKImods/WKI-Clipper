@@ -62,6 +62,35 @@ public sealed class ManualRecordingTests
         Assert.Contains("device removed", Assert.Single(env.Stopped).Note);
     }
 
+    [Fact]
+    public async Task A_source_of_an_earlier_recording_does_not_end_the_running_one()
+    {
+        using var env = new RecordingEnv(TestDisplays.Topology(TestDisplays.Lg()));
+        string first = env.Recording.Start();
+        env.WriteFootage(first);
+
+        await env.Recording.HandleSourceEnd(() => false, "old device removed", failed: true);
+
+        // No stop was asked for: a display change still continues the recording in a second part.
+        Assert.Equal(PartExitAction.Continues, env.Recording.OnPartExited(first, 1, stopRequested: false, ModeChangeStderr));
+        Assert.True(env.Recording.IsRecording);
+        Assert.Empty(env.Stopped);
+    }
+
+    [Fact]
+    public async Task A_source_that_ends_while_the_user_is_already_stopping_adds_no_failure_note()
+    {
+        using var env = new RecordingEnv(TestDisplays.Topology(TestDisplays.Lg()));
+        string first = env.Recording.Start();
+        env.WriteFootage(first);
+
+        await env.Recording.StopAsync();
+        await env.Recording.HandleSourceEnd(() => true, "device removed", failed: true);
+
+        env.Recording.OnPartExited(first, 0, stopRequested: true, "");
+        Assert.Null(Assert.Single(env.Stopped).Note);
+    }
+
     // ---- a part ffmpeg was killed on while it finished (faststart writes the index last) ----
 
     /// <summary>What a killed faststart part looks like: footage, but no moov (its index comes last).</summary>

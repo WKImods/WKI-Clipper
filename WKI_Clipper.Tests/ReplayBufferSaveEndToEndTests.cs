@@ -688,6 +688,64 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         Assert.True(File.Exists(seg), "a warm restart emptied the folder in use");
     }
 
+    // ---- not enough room for an output ----
+
+    /// <summary>A running buffer with a few seconds of footage.</summary>
+    private void RunningWithFootage()
+    {
+        FfRun.GenerateSegments(_ffmpeg!, BufferDir, 0, 12, KeyframeMode.ForcedAtSegmentBoundary);
+        var files = FfRun.SegmentsOf(BufferDir, 0);
+        var start = DateTime.UtcNow.AddSeconds(-14);
+        Stamp(files, start);
+        SetState(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", start, null) });
+    }
+
+    [Theory]
+    [InlineData(SaveKind.Clip)]
+    [InlineData(SaveKind.Gif)]
+    public async Task A_save_without_room_is_refused_before_anything_is_written_and_the_next_one_works(SaveKind kind)
+    {
+        if (_ffmpeg is null) return;
+        RunningWithFootage();
+        Task<string?> Save() => kind == SaveKind.Clip ? _buffer.SaveLastAsync() : _buffer.SaveGifAsync();
+        var replay = _settings.Current.ReplayBuffer;
+        int reserve = replay.MinimumFreeDiskMB;
+        replay.MinimumFreeDiskMB = int.MaxValue;   // no drive has that much to spare
+
+        Assert.Null(await Save());
+
+        var failure = Assert.Single(_failed);
+        Assert.Equal((kind, SaveFailureReason.NoDiskSpace), (failure.Kind, failure.Reason));
+        Assert.Single(_errors);
+        Assert.Empty(_started);
+        Assert.True(!Directory.Exists(ClipsDir) || Directory.GetFiles(ClipsDir, "*", SearchOption.AllDirectories).Length == 0);
+
+        replay.MinimumFreeDiskMB = reserve;
+        var path = await Save();   // the refusal let go of the save slot
+        Assert.True(File.Exists(path), string.Join(" | ", _errors));
+    }
+
+    [Theory]
+    [InlineData(200_000, true)]          // the output runs into the limit
+    [InlineData(100_000_000, false)]     // and stays far below it
+    public async Task Output_cut_off_at_its_size_limit_is_not_reported_as_a_success(long room, bool cutOff)
+    {
+        if (_ffmpeg is null) return;
+        const long margin = 2L << 20;   // what the run keeps back for ffmpeg's last packet and trailer
+        var output = Path.Combine(_dir, "limited.mp4");
+        var args = $"-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 10 -c:v mpeg4 -q:v 2 \"{output}\"";
+        var run = (Task)typeof(ReplayBufferService).GetMethod("RunWatchedFfmpegAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(_buffer, new object?[] { args, output, 10, null, null, null, margin + room })!;
+        await run;
+        var result = run.GetType().GetProperty("Result")!.GetValue(run)!;
+        T Read<T>(string name) => (T)result.GetType().GetProperty(name)!.GetValue(result)!;
+
+        Assert.Equal(0, Read<int>("ExitCode"));   // ffmpeg itself calls a truncated file a success
+        Assert.Equal(cutOff, Read<bool>("SpaceLimit"));
+        Assert.Equal(!cutOff, Read<bool>("Succeeded"));
+        Assert.True(new FileInfo(output).Length < margin + room);
+    }
+
     private void SetStateWithoutProcess(int generation, SegmentIdentity current, IEnumerable<GenerationInfo> generations)
     {
         Field("_bufferDir").SetValue(_buffer, BufferDir);

@@ -162,6 +162,37 @@ public sealed class CaptureSourceFailureTests : IDisposable
         Assert.True(_buffer.IsRunning);
     }
 
+    [Fact]
+    public async Task A_late_report_of_an_earlier_run_is_ignored()
+    {
+        if (_ffmpeg is null) return;
+        await StartAsync();
+        int earlier = Generation;
+        await RestartAfter(() => Call("WindowTargetLost", Generation, "size changed", false));
+
+        Call("SourceFailed", earlier, "stale source", false);
+        await RestartAfter(() => Call("SourceFailed", Generation, "live source", false));
+
+        Assert.Contains("live source", Assert.Single(_infos));
+        Assert.Equal(3, _starts);
+    }
+
+    [Fact]
+    public async Task Two_sources_of_one_run_failing_together_cost_one_restart()
+    {
+        if (_ffmpeg is null) return;
+        await StartAsync();
+        int run = Generation;
+
+        await RestartAfter(() =>
+        {
+            Call("SourceFailed", run, "first", false);
+            Call("SourceFailed", run, "second", false);
+        });
+
+        Assert.Single(_infos);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
