@@ -239,11 +239,13 @@ public sealed class HotkeyService : IDisposable
     {
         if (msg == User32.WM_HOTKEY)
         {
-            _fallback?.OnHotkey((uint)(lParam.ToInt64() >> 16) & 0xFFFF, User32.GetMessageTime());   // the high word is the virtual key
+            uint key = (uint)(lParam.ToInt64() >> 16) & 0xFFFF;   // the high word is the virtual key
+            bool alreadyRan = _fallback?.OnHotkey(key, User32.GetMessageTime()) == false;
             int id = wParam.ToInt32();
             if (_idToAction.TryGetValue(id, out var action))
             {
                 handled = true;
+                if (alreadyRan) return IntPtr.Zero;
                 Application.Current?.Dispatcher.BeginInvoke(() =>
                 {
                     HotkeyPressed?.Invoke(this, action);
