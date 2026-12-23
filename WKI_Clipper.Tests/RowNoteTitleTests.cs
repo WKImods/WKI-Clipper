@@ -37,6 +37,9 @@ internal static class WpfTestSupport
         {
             try { result = body(); }
             catch (Exception e) { error = e; }
+            // WPF gives every thread that touches it a hidden message window. Left to Windows, it is destroyed while the thread is
+            // already gone for .NET, and its window procedure then takes the whole test host down now and then.
+            finally { System.Windows.Threading.Dispatcher.FromThread(Thread.CurrentThread)?.InvokeShutdown(); }
         });
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
