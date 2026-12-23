@@ -22,6 +22,9 @@ public partial class AudioSettingsView : UserControl
     private MMDeviceEnumerator? _enumerator;
     private MMDevice? _micDevice;
     private MMDevice? _sysDevice;
+    // The picker value each meter device was resolved for; after a fallback the device id differs from it.
+    private string? _micMetered;
+    private string? _sysMetered;
     private System.Windows.Shapes.Rectangle? _micMeter;
     private System.Windows.Shapes.Rectangle? _sysMeter;
     private TextBlock? _micMeterText;
@@ -37,8 +40,6 @@ public partial class AudioSettingsView : UserControl
     private TextBlock? _gameCoupleNote;
     private TextBlock? _gameStatusText;
     private AppHost? _settingsHost;
-    // Saved devices that are not connected: listed for display only, there is nothing to meter.
-    private readonly HashSet<string> _missingDevices = new();
 
     public AudioSettingsView()
     {
@@ -756,15 +757,30 @@ public partial class AudioSettingsView : UserControl
         var host = App.Host;
         if (host is null || _enumerator is null) return;
 
-        // Resolve devices from current selection.
-        if (_micBox?.SelectedItem is AudioDeviceInfo m && !_missingDevices.Contains(m.Id) && (_micDevice == null || _micDevice.ID != m.Id))
-            _micDevice = ResolveDevice(_enumerator, DataFlow.Capture, m);
-        if (_sysBox?.SelectedItem is AudioDeviceInfo s && !_missingDevices.Contains(s.Id) && (_sysDevice == null || _sysDevice.ID != s.Id))
-            _sysDevice = ResolveDevice(_enumerator, DataFlow.Render, s);
+        // Resolve only when the selection changes: this runs every 80 ms. Roles as in AudioPipeService.
+        ResolveMeter(ref _micDevice, ref _micMetered, _micBox, DataFlow.Capture, Role.Communications);
+        ResolveMeter(ref _sysDevice, ref _sysMetered, _sysBox, DataFlow.Render, Role.Multimedia);
 
         TryUpdate(_micDevice, _micMeter, _micMeterText, _micEnable?.IsChecked ?? false);
         TryUpdate(_sysDevice, _sysMeter, _sysMeterText, _sysEnable?.IsChecked ?? false,
             CurrentNotice(host).State == SystemSoundState.GameOnly ? L.T("nur Spielton", "game audio only") : null);
+    }
+
+    private void ResolveMeter(ref MMDevice? device, ref string? metered, System.Windows.Controls.ComboBox? box,
+                              DataFlow flow, Role role)
+    {
+        if (_enumerator is null || box?.SelectedItem is not AudioDeviceInfo selected) return;
+        if (device is not null && metered == selected.Id) return;
+        device?.Dispose();
+        metered = selected.Id;
+        // A device that is not there records as the Windows default, so that is what the meter shows.
+        device = ResolveDevice(_enumerator, flow, selected) ?? DefaultDevice(_enumerator, flow, role);
+    }
+
+    private static MMDevice? DefaultDevice(MMDeviceEnumerator e, DataFlow flow, Role role)
+    {
+        try { return e.GetDefaultAudioEndpoint(flow, role); }
+        catch { return null; }   // no device of this kind at all
     }
 
     private static void TryUpdate(MMDevice? dev, System.Windows.Shapes.Rectangle? meter,
@@ -1016,7 +1032,6 @@ public partial class AudioSettingsView : UserControl
             DisplayMemberPath = nameof(AudioDeviceInfo.Name)
         };
         var choices = AudioDeviceChoices.Build(devices, kind, selectedIdOrName);
-        if (choices.MissingId is { } missing) _missingDevices.Add(missing);
         foreach (var device in choices.Items) box.Items.Add(device);
         box.SelectedIndex = choices.Selected;
         return box;
