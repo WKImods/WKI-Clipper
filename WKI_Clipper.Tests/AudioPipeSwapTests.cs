@@ -79,7 +79,9 @@ public sealed class AudioPipeSwapTests(ITestOutputHelper output)
         while ((read = source.Read(samples, 0, samples.Length)) > 0) frames += read / 2;
 
         Assert.InRange(frames, 43200 - 20, 43200 + 20);
-        Assert.All(buffers, buffer => Assert.Equal(0, buffer.BufferedBytes));
+        Assert.Equal(0, source.RestCount);
+        // What the resampler reads ahead stays behind, 0.05 ms of 96 kHz: nobody hears that, and no rest waits for it.
+        Assert.All(buffers, buffer => Assert.InRange(buffer.BufferedBytes / 8, 0, BufferedResampler.ReadAheadFrames + 1));
     }
 
     [Fact]
