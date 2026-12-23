@@ -635,6 +635,22 @@ public sealed class ReplayBufferMonitorTests
         Assert.Contains("Framerate", hint);
         Assert.Empty(env.Errors);
         Assert.Empty(env.Starts);   // no restart
+
+        // Every Alt-Tab starts a new run: the same settings are not announced again, changed ones are.
+        void NextRun(int generation, string stream)
+        {
+            start = now;
+            PrivateField("_epoch").SetValue(env.Buffer,
+                new BufferEpoch(RingPlan.Create(300, 5), new SegmentIdentity("win:1:1x1", stream), generation, env.Root, ram ? store : null));
+            PrivateField("_rateWatch").SetValue(env.Buffer, new FrameRateWatch(60, start));
+            now = now.AddSeconds(60);
+            for (int i = 0; i < 4; i++) Segment(generation, i, 125);
+            env.Buffer.CheckFrameRate();
+        }
+        NextRun(4, "h264_amf|60|Native|0|wgc|EncoderDefault");
+        Assert.Single(infos);
+        NextRun(5, "h264_amf|60|FullHD|0|wgc|EncoderDefault");
+        Assert.Equal(2, infos.Count);
     }
 
     // ---- a buffer folder that holds the user's own files ----

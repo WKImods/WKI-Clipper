@@ -148,11 +148,13 @@ public partial class App : Application
             };
             Host.ReplayBuffer.BufferError += (_, msg) =>
             {
-                ToastService.Show(Views.ToastKind.Warning, L.T("Buffer-Fehler", "Buffer error"), msg, durationSeconds: 6.0);
+                ToastService.Show(Views.ToastKind.Warning, L.T("Buffer-Fehler", "Buffer error"), msg,
+                    durationSeconds: ToastService.ReadingSeconds(msg, atLeast: 6.0));
             };
             Host.ReplayBuffer.BufferInfo += (_, msg) =>
             {
-                ToastService.Show(Views.ToastKind.Info, L.T("Replay-Buffer", "Replay buffer"), msg, durationSeconds: 3.5);
+                ToastService.Show(Views.ToastKind.Info, L.T("Replay-Buffer", "Replay buffer"), msg,
+                    durationSeconds: ToastService.ReadingSeconds(msg, atLeast: 3.5));
             };
             // The recorded monitor is not the one it should be (fallback to the primary), or is again.
             Host.ReplayBuffer.CaptureNotice += (_, notice) =>

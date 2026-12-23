@@ -98,6 +98,8 @@ public sealed class ReplayBufferService : IDisposable
     private bool _sleepAnnounced;
     // Watchdog only: whether the running ffmpeg keeps up with the set frame rate; null when that cannot be told.
     private FrameRateWatch? _rateWatch;
+    // The settings the user was told about: every Alt-Tab in Auto mode starts a new run, the hint comes once.
+    private string? _rateHintFor;
     // The ring the RUNNING ffmpeg was started with. Settings change instantly but segment_wrap is
     // fixed until the debounced restart, so picks and prune must be sized from this, not from
     // the settings alone. A reference (RingPlan is a class) so another thread never sees a torn plan.
@@ -506,6 +508,7 @@ public sealed class ReplayBufferService : IDisposable
         // A start of its own is a new episode: its first start without a picture gets the toast again, a sleeping monitor its notice.
         _noPictureStreak = 0;
         _sleepAnnounced = false;
+        _rateHintFor = null;
         _soundOffReason = null;
         _soundOffAnnounced = false;
         _diskCutAnnounced = false;
@@ -2861,8 +2864,8 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>
-    /// A run that records far fewer pictures than set looks healthy everywhere else: say it once, with what helps, and leave
-    /// the number in the log. No restart - it would only cost footage and the next run would be as slow.
+    /// A run that records far fewer pictures than set looks healthy everywhere else: say it once per session and settings,
+    /// with what helps, and leave the number of every run in the log. No restart - it would only cost footage and the next run would be as slow.
     /// </summary>
     internal void CheckFrameRate()
     {
@@ -2873,6 +2876,8 @@ public sealed class ReplayBufferService : IDisposable
             string measured = fps.ToString("0", CultureInfo.InvariantCulture);
             Logger.Warn($"ReplayBuffer: only {fps.ToString("0.0", CultureInfo.InvariantCulture)} of {watch.Fps} pictures per second " +
                         $"in the last {FrameRateWatch.SegmentsInARow} segments of generation {epoch.Generation} ({epoch.Identity.Stream})");
+            if (_rateHintFor == epoch.Identity.SettingsKey) return;
+            _rateHintFor = epoch.Identity.SettingsKey;
             BufferInfo?.Invoke(this, L.T(
                 $"Die Aufnahme schafft nur {measured} von {watch.Fps} Bildern pro Sekunde. Unter Video Auflösung, Qualität oder Framerate senken.",
                 $"The recording only manages {measured} of {watch.Fps} pictures per second. Lower the resolution, quality or frame rate under Video."));

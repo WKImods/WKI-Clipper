@@ -20,6 +20,9 @@ public static class ToastService
 
     private static readonly List<ToastNotificationWindow> _active = new();
 
+    /// <summary>How long a message has to stay so it can be read while a game runs: about 18 characters a second.</summary>
+    public static double ReadingSeconds(string body, double atLeast) => Math.Clamp(body.Length / 18.0, atLeast, 12.0);
+
     public static void Show(ToastKind kind, string title, string body, string? filePath = null,
                             double durationSeconds = 4.0)
     {
