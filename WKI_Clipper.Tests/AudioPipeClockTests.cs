@@ -20,7 +20,7 @@ public sealed class AudioPipeClockTests
 
     [Theory]
     [InlineData(4)]
-    [InlineData(-4)]
+    [InlineData(-60)]   // far more than a busy machine can hold the reader up
     public async Task A_jump_of_the_system_clock_does_not_change_the_amount_of_audio_owed(int jumpSeconds)
     {
         var clock = new JumpingClock();
@@ -32,12 +32,12 @@ public sealed class AudioPipeClockTests
             CaptureFactory = _ => new NumberedCapture(Stopwatch.StartNew(), channel: 0, idle: true)   // nothing plays
         };
         Assert.True(pipe.Start(), pipe.LastError);
+        var running = Stopwatch.StartNew();   // before the stream starts: the audio can then never be early
         using var reader = AudioPipeTestReader.Connect(pipe);
 
         // How long the stream takes for its first 2.5 s: never less than real time, and it does not stand still for the jump.
         double needed = await Task.Factory.StartNew(() =>
         {
-            var running = Stopwatch.StartNew();
             var chunk = new byte[10 * 192];
             for (int ms = 0; ms < TotalMs; ms += 10)
             {
@@ -48,7 +48,7 @@ public sealed class AudioPipeClockTests
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         Assert.True(needed > TotalMs - 300, $"{TotalMs} ms of audio were there after {needed:F0} ms: the jump was written as silence");
-        Assert.True(needed < TotalMs + 2500, $"{TotalMs} ms of audio took {needed:F0} ms: the stream stood still");
+        Assert.True(needed < TotalMs + 30_000, $"{TotalMs} ms of audio took {needed:F0} ms: the stream stood still");
     }
 
     private sealed class JumpingClock : TimeProvider

@@ -63,19 +63,22 @@ public sealed class AudioPipeBacklogTests(ITestOutputHelper output)
         var clock = Stopwatch.StartNew();
         using var pipe = Start(null, new NumberedCapture(clock, channel: 0));
         using var reader = AudioPipeTestReader.Connect(pipe);
+        double start = clock.Elapsed.TotalMilliseconds;
         var heard = await Task.Factory.StartNew(() =>
         {
             var samples = new List<short>();
             var chunk = new byte[10 * 192];
             while (samples.Count < 96 * 1000) Read(reader, chunk, samples);
             Thread.Sleep(7000);   // the buffer holds 5 s, the rest is lost
-            while (samples.Count < 96 * 11_000) Read(reader, chunk, samples);
+            // Catch up with real time first, a busy machine takes longer for that. Two seconds later everything is settled.
+            while (samples.Count / 96 < clock.Elapsed.TotalMilliseconds - start - 150) Read(reader, chunk, samples);
+            for (int ms = 0; ms < 2000; ms += 10) Read(reader, chunk, samples);
             return samples.ToArray();
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         int Offset(int ms) => heard[ms * 96] - ms;
         int before = Offset(900);
-        var after = Enumerable.Range(9500, 1400).Where(ms => heard[ms * 96] != 0).Select(Offset).ToArray();
+        var after = Enumerable.Range(heard.Length / 96 - 1400, 1400).Where(ms => heard[ms * 96] != 0).Select(Offset).ToArray();
         output.WriteLine($"offset before {before} ms, after {after.DefaultIfEmpty().Min()} to {after.DefaultIfEmpty().Max()} ms, {after.Length} of 1400 ms sound");
         Assert.True(after.Length > 1200, $"only {after.Length} of 1400 ms have sound after the stall");
         Assert.All(after, offset => Assert.InRange(offset - before, -500, 500));

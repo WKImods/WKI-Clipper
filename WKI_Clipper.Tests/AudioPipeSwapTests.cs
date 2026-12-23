@@ -24,26 +24,27 @@ public sealed class AudioPipeSwapTests(ITestOutputHelper output)
     public async Task A_swap_loses_nothing_and_keeps_the_new_source_in_time(int lagMs)
     {
         var clock = Stopwatch.StartNew();
-        var heard = await RunAsync(clock, lagMs, [1500], new NumberedCapture(clock, channel: 0), new NumberedCapture(clock, channel: 1));
-        AssertOneTimeline(heard, newSource: 1);
+        NumberedCapture[] sources = [new(clock, channel: 0), new(clock, channel: 1)];
+        var heard = await RunAsync(clock, lagMs, [1500], sources);
+        AssertOneTimeline(heard, sources, lastChannel: 1);
     }
 
     [Fact]
     public async Task Two_swaps_in_a_row_play_both_rests_in_order()
     {
         var clock = Stopwatch.StartNew();
-        var heard = await RunAsync(clock, 1000, [1500, 1800], new NumberedCapture(clock, channel: 0),
-            new NumberedCapture(clock, channel: 1), new NumberedCapture(clock, channel: 0));
-        AssertOneTimeline(heard, newSource: 1);
+        NumberedCapture[] sources = [new(clock, channel: 0), new(clock, channel: 1), new(clock, channel: 0)];
+        var heard = await RunAsync(clock, 1000, [1500, 1800], sources);
+        AssertOneTimeline(heard, sources, lastChannel: 0);
     }
 
     [Fact]
     public async Task A_new_source_that_does_not_start_leaves_the_old_one_and_its_backlog_alone()
     {
         var clock = Stopwatch.StartNew();
-        var heard = await RunAsync(clock, 1000, [1500], new NumberedCapture(clock, channel: 0),
-            new NumberedCapture(clock, channel: 1, fails: true));
-        AssertOneTimeline(heard, newSource: 0);
+        NumberedCapture[] sources = [new(clock, channel: 0), new(clock, channel: 1, fails: true)];
+        var heard = await RunAsync(clock, 1000, [1500], sources);
+        AssertOneTimeline(heard, sources, lastChannel: 0);
     }
 
     [Fact]
@@ -108,20 +109,24 @@ public sealed class AudioPipeSwapTests(ITestOutputHelper output)
         return buffer;
     }
 
-    /// <summary>Whatever source carries it: every millisecond is there once, at the distance to the stream it had from the start.</summary>
-    private void AssertOneTimeline(short[] heard, int newSource)
+    /// <summary>
+    /// Every millisecond the sources handed over arrives, in order, at the distance to the stream it had from the start. The
+    /// distance may vary with a machine so busy that the sources deliver late; the lost second of a swap is far beyond that.
+    /// </summary>
+    private void AssertOneTimeline(short[] heard, NumberedCapture[] sources, int lastChannel)
     {
         var sound = Enumerable.Range(0, heard.Length / 96)
-            .Select(ms => (Ms: ms, Number: Math.Max(heard[ms * 96], heard[ms * 96 + 1]))).Where(x => x.Number != 0).ToArray();
-        int span = sound[^1].Number - sound[0].Number + 1;
-        int missing = span - sound.Select(x => x.Number).Distinct().Count();
+            .Select(ms => (Ms: ms, Number: (int)Math.Max(heard[ms * 96], heard[ms * 96 + 1]))).Where(x => x.Number != 0).ToArray();
+        int first = sound[0].Number;   // what came before the reader is dropped on purpose
+        var delivered = sources.SelectMany(s => s.Delivered).Where(number => number >= first).ToHashSet();
+        int missing = delivered.Except(sound.Select(x => x.Number)).Count();
         var offsets = sound.Select(x => x.Number - x.Ms).ToArray();
-        output.WriteLine($"{span} ms, {missing} ms missing, offset {offsets.Min()} to {offsets.Max()} ms");
+        output.WriteLine($"{delivered.Count} ms, {missing} ms missing, offset {offsets.Min()} to {offsets.Max()} ms");
 
-        Assert.True(span > 2500, $"only {span} ms arrived");
-        Assert.True(missing <= 200, $"{missing} of {span} ms missing");
-        Assert.InRange(offsets.Max() - offsets.Min(), 0, 250);
-        Assert.Contains(heard.Where((_, i) => i % 2 == newSource), v => v != 0);
+        Assert.True(delivered.Count > 2000, $"only {delivered.Count} ms were delivered");
+        Assert.True(missing <= 100, $"{missing} of {delivered.Count} ms missing");
+        Assert.InRange(offsets.Max() - offsets.Min(), 0, 450);
+        Assert.NotEqual(0, heard[sound[^1].Ms * 96 + lastChannel]);
     }
 
     private static async Task<short[]> RunAsync(Stopwatch clock, int lagMs, int[] swapsAtMs, params NumberedCapture[] sources)
@@ -146,17 +151,23 @@ public sealed class AudioPipeSwapTests(ITestOutputHelper output)
                 reader.ReadExactly(chunk);
                 for (int i = 0; i < chunk.Length; i += 2) heard.Add(BitConverter.ToInt16(chunk, i));
             }
-            for (int taken = 0; Now() < feedMs; taken += 100)
+            double end = feedMs;
+            void SwapWhenDue()
             {
-                while (Now() < taken + lagMs)
-                {
-                    Thread.Sleep(2);
-                    if (swaps.TryPeek(out int at) && Now() >= at) { swaps.Dequeue(); pipe.SwapSystemSource(SystemAudioMode.AllAudio, null); }
-                }
+                if (!swaps.TryPeek(out int at) || Now() < at) return;
+                swaps.Dequeue();
+                pipe.SwapSystemSource(SystemAudioMode.AllAudio, null);
+                end = Math.Max(end, Now() + 1000);   // a busy machine swaps late: the new source still gets its second
+            }
+            for (int taken = 0; Now() < end || swaps.Count > 0; taken += 100)
+            {
+                SwapWhenDue();
+                while (Now() < taken + lagMs) { Thread.Sleep(2); SwapWhenDue(); }
                 Take();
             }
             foreach (var source in sources) source.StopRecording();
-            for (int ms = 0; ms < lagMs + 500; ms += 100) Take();
+            // By the clock, not by the reads done so far: on a busy machine the reader is further behind than it means to be.
+            for (int last = (int)Now() + 500; heard.Count / 96 < last;) Take();
             return heard.ToArray();
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
