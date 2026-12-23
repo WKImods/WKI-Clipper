@@ -746,6 +746,105 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         Assert.True(new FileInfo(output).Length < margin + room);
     }
 
+    // ---- the segment ffmpeg is still writing ----
+
+    /// <summary>
+    /// The file ffmpeg writes at this moment. Windows leaves its size at 0 in the directory listing until it is closed;
+    /// <paramref name="listed"/> = something (Explorer, a virus scanner) opened and closed it, which brings the entry up to date.
+    /// </summary>
+    private FileStream OpenSegment(string path, bool listed)
+    {
+        var open = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        open.Write(new byte[200_000]);
+        open.Flush();
+        if (listed) File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose();
+        long entry = new DirectoryInfo(BufferDir).EnumerateFiles(Path.GetFileName(path)).Single().Length;
+        Assert.Equal(listed ? 200_000 : 0, entry);
+        return open;
+    }
+
+    private T Call<T>(string method, params object?[] args)
+        => (T)typeof(ReplayBufferService).GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_buffer, args)!;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Only_the_open_segment_is_left_out_and_never_the_newest_finished_one(bool listed)
+    {
+        if (_ffmpeg is null) return;
+        FfRun.GenerateSegments(_ffmpeg, BufferDir, 0, 10, KeyframeMode.ForcedAtSegmentBoundary);
+        // seg_0_95 ... seg_0_104: as text, 99 would be the highest index.
+        var finished = FfRun.SegmentsOf(BufferDir, 0).Select((file, i) =>
+        {
+            var renamed = Path.Combine(BufferDir, $"seg_0_{95 + i:00}.mp4");
+            File.Move(file, renamed);
+            return renamed;
+        }).ToList();
+        double sum = finished.Sum(Duration);
+        Stamp(finished, DateTime.UtcNow.AddSeconds(-(sum + 0.5)));
+        using var open = OpenSegment(Path.Combine(BufferDir, $"seg_0_{95 + finished.Count:00}.mp4"), listed);
+        SetState(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", DateTime.UtcNow.AddMinutes(-5), null) });
+
+        Assert.Equal(finished.Count, _buffer.AvailableSeconds());
+        Assert.Equal(finished.Count, Call<List<(long, DateTime)>>("RecentSamples", (Func<GenerationInfo, bool>)(_ => true), 100).Count);
+        Assert.NotNull(await _buffer.SaveLastAsync());
+
+        var info = Assert.Single(_saved);
+        Assert.Empty(info.Gaps);
+        Assert.True(Math.Abs(info.Seconds - sum) < 0.01, $"saved {info.Seconds:0.000} s of {sum:0.000} s finished footage");
+    }
+
+    [Theory]
+    [InlineData(null)]    // ffmpeg has not opened its first file yet
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Right_after_a_restart_the_last_segment_of_the_run_before_is_kept(bool? openListed)
+    {
+        if (_ffmpeg is null) return;
+        FfRun.GenerateSegments(_ffmpeg, BufferDir, 0, 10, KeyframeMode.ForcedAtSegmentBoundary);
+        var gen0 = FfRun.SegmentsOf(BufferDir, 0);
+        double sum = gen0.Sum(Duration);
+        var end0 = Stamp(gen0, DateTime.UtcNow.AddSeconds(-(sum + 1)));
+        using var open = openListed is { } listed ? OpenSegment(Path.Combine(BufferDir, "seg_1_00.mp4"), listed) : null;
+        SetState(1, Arma, new[]
+        {
+            new GenerationInfo(0, Arma, "Arma", end0.AddMinutes(-5), end0),
+            new GenerationInfo(1, Arma, "Arma", end0.AddSeconds(0.5), null),
+        });
+
+        Assert.Equal(gen0.Count, _buffer.AvailableSeconds());
+        Assert.NotNull(await _buffer.SaveLastAsync());
+
+        Assert.True(Math.Abs(Assert.Single(_saved).Seconds - sum) < 0.01, $"saved {_saved[0].Seconds:0.000} s of {sum:0.000} s");
+    }
+
+    [Theory]
+    [InlineData(5, false, false, true)]        // finished 5 s ago, the next one is being written: healthy
+    [InlineData(5, true, false, true)]
+    [InlineData(30, false, true, true)]        // nothing finished for 30 s (the limit is 20 s)
+    [InlineData(30, true, true, true)]
+    [InlineData(null, false, true, false)]     // the open file is all there is and never ends
+    [InlineData(null, true, true, false)]
+    public void The_ring_stands_still_when_no_segment_was_finished_in_time(int? finishedSecondsAgo, bool openListed,
+        bool stalled, bool delivered)
+    {
+        if (_ffmpeg is null) return;
+        if (finishedSecondsAgo is { } ago)
+        {
+            var file = Path.Combine(BufferDir, "seg_0_00.mp4");
+            File.WriteAllBytes(file, new byte[50_000]);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddSeconds(-ago));
+        }
+        using var open = OpenSegment(Path.Combine(BufferDir, "seg_0_01.mp4"), openListed);
+        SetState(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", DateTime.UtcNow.AddMinutes(-1), null) });
+        Field("_genStartedUtc").SetValue(_buffer, DateTime.UtcNow.AddMinutes(-1));
+
+        var args = new object?[] { null, null };
+        Assert.Equal(stalled, Call<bool>("IsStalled", args));
+        Assert.Equal(delivered, (bool)args[1]!);
+        Assert.InRange(((TimeSpan)args[0]!).TotalSeconds, finishedSecondsAgo ?? 60, (finishedSecondsAgo ?? 60) + 5);
+    }
+
     private void SetStateWithoutProcess(int generation, SegmentIdentity current, IEnumerable<GenerationInfo> generations)
     {
         Field("_bufferDir").SetValue(_buffer, BufferDir);

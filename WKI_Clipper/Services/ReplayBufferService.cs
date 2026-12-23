@@ -1115,15 +1115,10 @@ public sealed class ReplayBufferService : IDisposable
     {
         try
         {
-            var files = new DirectoryInfo(_bufferDir).EnumerateFiles("seg_*.mp4")
-                .Where(fi => fi.Length > 1024 && fi.LastWriteTimeUtc >= _sessionStartUtc
-                             && SegmentName.TryParseGeneration(fi.Name, out int g)
-                             && _generations.TryGetValue(g, out var info) && match(info))
-                .OrderBy(fi => fi.LastWriteTimeUtc)
-                .ToList();
-            // The newest may still be open (and small).
-            if (files.Count > 0) files.RemoveAt(files.Count - 1);
-            return files.TakeLast(max).Select(fi => (fi.Length, fi.LastWriteTimeUtc)).ToList();
+            return SegmentFiles(_bufferDir, _generation).Complete
+                .Where(f => f.File.LastWriteTimeUtc >= _sessionStartUtc
+                            && _generations.TryGetValue(f.Generation, out var info) && match(info))
+                .TakeLast(max).Select(f => (f.File.Length, f.File.LastWriteTimeUtc)).ToList();
         }
         catch { return new List<(long, DateTime)>(); }
     }
@@ -1845,15 +1840,12 @@ public sealed class ReplayBufferService : IDisposable
         int complete;
         try
         {
-            complete = new DirectoryInfo(_bufferDir).EnumerateFiles("seg_*.mp4")
-                .Count(fi => fi.Length > 1024
-                             && fi.LastWriteTimeUtc >= _sessionStartUtc
-                             && fi.LastWriteTimeUtc > cutoff
-                             && IsCurrentIdentity(fi.Name, identity));
+            complete = SegmentFiles(_bufferDir, _generation).Complete
+                .Count(f => f.File.LastWriteTimeUtc >= _sessionStartUtc
+                            && f.File.LastWriteTimeUtc > cutoff
+                            && IsIdentity(f.Generation, identity));
         }
         catch { return 0; }
-        // Exclude the one segment currently being written.
-        complete = Math.Max(0, complete - 1);
         return Math.Min(target, complete * segSec);
     }
 
@@ -2280,17 +2272,15 @@ public sealed class ReplayBufferService : IDisposable
                 age = newest is null ? sinceStart : DateTime.UtcNow - newest.EndUtc;
                 return age > stale;
             }
-            var files = new DirectoryInfo(_bufferDir).EnumerateFiles("seg_*.mp4")
-                .Where(fi => fi.Length > 1024 && IsCurrentIdentity(fi.Name, identity))
-                .Select(fi => (fi.LastWriteTimeUtc, Generation: SegmentName.TryParseGeneration(fi.Name, out int g) ? g : -1))
-                .OrderBy(f => f.LastWriteTimeUtc)
-                .ToList();
+            var (files, open) = SegmentFiles(_bufferDir, run);
+            files.RemoveAll(f => !IsIdentity(f.Generation, identity));
 
-            // Fewer than two files after the grace period means nothing ever completed.
-            if (files.Count < 2) { age = sinceStart; return true; }
+            // Nothing completed after the grace period.
+            if (files.Count == 0) { age = sinceStart; return true; }
 
-            deliveredAny = StallRestartPolicy.DeliveredByRun(files.Select(f => f.Generation), run);
-            age = DateTime.UtcNow - files[^2].LastWriteTimeUtc;
+            deliveredAny = StallRestartPolicy.DeliveredByRun(
+                files.Select(f => f.Generation).Concat(open is null ? Array.Empty<int>() : new[] { run }), run);
+            age = DateTime.UtcNow - files[^1].File.LastWriteTimeUtc;
             return age > stale;
         }
         catch { return false; }
@@ -2344,6 +2334,29 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>
+    /// The segment files in <paramref name="dir"/>, oldest first, without the one ffmpeg is still writing: the highest index
+    /// of the running generation. It is told by its name, not by size or age: NTFS brings a directory entry up to date when
+    /// the file is closed, so the open file is listed with 0 bytes - unless something (Explorer, a virus scanner) opened and
+    /// closed it in between. "Drop the small ones, then the newest" therefore dropped the newest FINISHED segment, and every
+    /// clip from the disk ended one segment too early.
+    /// </summary>
+    private static (List<(FileInfo File, int Generation)> Complete, FileInfo? Open) SegmentFiles(string dir, int runningGeneration)
+    {
+        var all = new DirectoryInfo(dir).EnumerateFiles("seg_*.mp4")
+            .Where(fi => (fi.Attributes & FileAttributes.ReparsePoint) == 0)
+            .Select(fi => (File: fi, Parsed: SegmentName.TryParse(fi.Name, out int gen, out int index), Generation: gen, Index: index))
+            .Where(f => f.Parsed)
+            .ToList();
+        var open = all.Where(f => f.Generation == runningGeneration)
+            .OrderByDescending(f => f.Index).Select(f => f.File).FirstOrDefault();
+        var complete = all.Where(f => f.File != open && f.File.Length > 1024)
+            .OrderBy(f => f.File.LastWriteTimeUtc)
+            .Select(f => (f.File, f.Generation))
+            .ToList();
+        return (complete, open);
+    }
+
+    /// <summary>
     /// The complete segments of the identity in <paramref name="epoch"/>, oldest→newest: everything the ring holds,
     /// session-filtered, without the segment ffmpeg is still writing (no moov atom yet). Everything that depends on
     /// "the running recording" - identity, generation, folder, ring - comes from the one snapshot.
@@ -2353,32 +2366,20 @@ public sealed class ReplayBufferService : IDisposable
         var ring = epoch.Ring;
         if (epoch.Memory is not null)
             throw new InvalidOperationException("RAM epochs are collected with CollectCompleteMemory");
-        var files = new DirectoryInfo(epoch.BufferDir).EnumerateFiles("seg_*.mp4")
-            .Where(fi => (fi.Attributes & FileAttributes.ReparsePoint) == 0
-                         && fi.Length > 1024
-                         && fi.LastWriteTimeUtc >= _sessionStartUtc
-                         && IsCurrentIdentity(fi.Name, epoch.Identity))
-            .OrderBy(fi => fi.LastWriteTimeUtc)
+        var files = SegmentFiles(epoch.BufferDir, epoch.Generation).Complete
+            .Where(f => f.File.LastWriteTimeUtc >= _sessionStartUtc && IsIdentity(f.Generation, epoch.Identity))
             .ToList();
-
-        // The newest file is the one being written - but only if it belongs to the running generation. Dropping
-        // the newest unconditionally threw away a good segment of the previous generation right after a restart.
-        if (files.Count > 0 && SegmentName.TryParseGeneration(files[^1].Name, out int newestGen) && newestGen == epoch.Generation)
-            files.RemoveAt(files.Count - 1);
         if (files.Count == 0) return (new List<SegmentCandidate>(), BufferMaterial.NotEnoughYet);
 
         // _sessionStartUtc is the only other time filter, and after hours of uptime it lets
         // everything through. A ring that stopped turning therefore used to be served as
         // "the last N seconds": one real case handed out a single 15-hour-old segment, and
         // did so identically on every press because nothing on disk changed any more.
-        if (BufferHealth.Judge(files[^1].LastWriteTimeUtc, nowUtc, Math.Max(1, ring.SegmentSeconds)) == BufferMaterial.Stalled)
+        if (BufferHealth.Judge(files[^1].File.LastWriteTimeUtc, nowUtc, Math.Max(1, ring.SegmentSeconds)) == BufferMaterial.Stalled)
             return (new List<SegmentCandidate>(), BufferMaterial.Stalled);
 
-        var list = files.Select(fi =>
-        {
-            SegmentName.TryParseGeneration(fi.Name, out int g);
-            return new SegmentCandidate(fi.FullName, g, fi.LastWriteTimeUtc, fi.Length, null);
-        }).ToList();
+        var list = files.Select(f =>
+            new SegmentCandidate(f.File.FullName, f.Generation, f.File.LastWriteTimeUtc, f.File.Length, null)).ToList();
         return (list, BufferMaterial.Ok);
     }
 
@@ -3235,16 +3236,9 @@ public sealed class ReplayBufferService : IDisposable
     }
 
     /// <summary>
-    /// True when the segment file belongs to a generation with the CURRENT identity (same window+size /
-    /// monitor+size and the same encoding). Filenames are seg_{gen}_{NN}.mp4.
+    /// True when generation <paramref name="gen"/> recorded <paramref name="id"/> (null = any): the same window+size /
+    /// monitor+size and the same encoding.
     /// </summary>
-    private bool IsCurrentIdentity(string fileName, SegmentIdentity? id)
-    {
-        if (id is null) return true;
-        return SegmentName.TryParseGeneration(fileName, out int gen) && IsIdentity(gen, id);
-    }
-
-    /// <summary>True when generation <paramref name="gen"/> recorded <paramref name="id"/> (null = any).</summary>
     private bool IsIdentity(int gen, SegmentIdentity? id)
         => id is null || (_generations.TryGetValue(gen, out var info) && info.Identity == id);
 
