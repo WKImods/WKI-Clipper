@@ -202,7 +202,7 @@ public sealed class ManualRecordingService : IDisposable
             videoInputArgs: videoArgs);
         Logger.Info("[rec-ffmpeg] CMD: " + args);
 
-        _ffmpeg = new FFmpegService();
+        _ffmpeg = FFmpegService.ForRecording(settings.Video.Codec);
         if (!_ffmpeg.IsAvailable())
         {
             _audio?.Dispose();

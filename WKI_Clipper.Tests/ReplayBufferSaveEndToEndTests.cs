@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -735,7 +736,7 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         var output = Path.Combine(_dir, "limited.mp4");
         var args = $"-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 10 -c:v mpeg4 -q:v 2 \"{output}\"";
         var run = (Task)typeof(ReplayBufferService).GetMethod("RunWatchedFfmpegAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .Invoke(_buffer, new object?[] { args, output, 10, null, null, null, margin + room })!;
+            .Invoke(_buffer, new object?[] { args, output, 10, null, null, null, margin + room, null })!;
         await run;
         var result = run.GetType().GetProperty("Result")!.GetValue(run)!;
         T Read<T>(string name) => (T)result.GetType().GetProperty(name)!.GetValue(result)!;
@@ -744,6 +745,22 @@ public sealed class ReplayBufferSaveEndToEndTests : IDisposable
         Assert.Equal(cutOff, Read<bool>("SpaceLimit"));
         Assert.Equal(!cutOff, Read<bool>("Succeeded"));
         Assert.True(new FileInfo(output).Length < margin + room);
+    }
+
+    [Fact]
+    public async Task Copying_a_clip_together_runs_above_normal_but_making_a_gif_does_not()
+    {
+        if (_ffmpeg is null) return;
+        FfRun.GenerateSegments(_ffmpeg, BufferDir, 0, 6, KeyframeMode.ForcedAtSegmentBoundary);
+        Stamp(FfRun.SegmentsOf(BufferDir, 0), DateTime.UtcNow.AddSeconds(-6.5));
+        SetState(0, Arma, new[] { new GenerationInfo(0, Arma, "Arma", DateTime.UtcNow.AddMinutes(-5), null) });
+        ProcessPriorityClass? LastRun() => ((FFmpegService)Field("_concatFfmpeg").GetValue(_buffer)!).Priority;
+
+        Assert.NotNull(await _buffer.SaveLastAsync());
+        Assert.Equal(ProcessPriorityClass.AboveNormal, LastRun());
+
+        Assert.NotNull(await _buffer.SaveGifAsync());
+        Assert.Null(LastRun());
     }
 
     // ---- the segment ffmpeg is still writing ----

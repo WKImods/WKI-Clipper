@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -767,7 +768,7 @@ public sealed class ReplayBufferService : IDisposable
         // Empty in RAM mode, the hidden ring in disk mode: nothing to look at in Explorer either way - if the folder is ours.
         if (_folderProblem is null) SegmentVisibility.UpdateFolder(_bufferDir, IsOurFolder(_bufferDir));
 
-        _ffmpeg = new FFmpegService();
+        _ffmpeg = FFmpegService.ForRecording(settings.Video.Codec);
         if (!_ffmpeg.IsAvailable())
         {
             BufferError?.Invoke(this, "ffmpeg.exe not found");
@@ -2064,6 +2065,7 @@ public sealed class ReplayBufferService : IDisposable
             var expected = new ConcatExpectation(expectedBytes, 0);
             var run = await RunWatchedFfmpegAsync(args, partPath, clipSeconds, expected: expected,
                 byteLimit: concatBytes,
+                priority: ProcessPriorityClass.AboveNormal,   // only a copy, yet next to a game it took up to 10 s at Normal
                 onOutputLength: len =>
                 {
                     double fraction = ClipSavePolicy.Fraction(len, expectedBytes);
@@ -2663,7 +2665,7 @@ public sealed class ReplayBufferService : IDisposable
     /// </summary>
     private async Task<WatchedRun> RunWatchedFfmpegAsync(string args, string outputPath, int clipSeconds,
         TimeSpan? stallLimit = null, ConcatExpectation? expected = null, Action<long>? onOutputLength = null,
-        long byteLimit = 0)
+        long byteLimit = 0, ProcessPriorityClass? priority = null)
     {
         // FFmpeg can cross -fs by one packet and still return success. Leave space
         // for its final packet/trailer and discard output which may have been truncated.
@@ -2674,7 +2676,7 @@ public sealed class ReplayBufferService : IDisposable
             args = args.Insert(outputArg, $"-fs {muxLimit} ");
         }
         _concatFfmpeg?.Dispose();
-        _concatFfmpeg = new FFmpegService(FfmpegPathOverride);
+        _concatFfmpeg = new FFmpegService(FfmpegPathOverride) { Priority = priority };
         if (!_concatFfmpeg.IsAvailable()) return new WatchedRun(-1, null);
         var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         _concatFfmpeg.Exited += (_, code) => tcs.TrySetResult(code);

@@ -44,6 +44,13 @@ public sealed class FFmpegService : IDisposable
     /// </summary>
     public Stream? StandardOutputStream => _process?.StandardOutput.BaseStream;
 
+    /// <summary>Priority class the ffmpeg process gets right after its start; null = the one Windows gives it (Normal).</summary>
+    public ProcessPriorityClass? Priority { get; init; }
+
+    /// <summary>The ffmpeg of a recording (replay buffer, Ctrl+F9), with the priority its encoder calls for.</summary>
+    public static FFmpegService ForRecording(string codec, string? ffmpegPath = null)
+        => new(ffmpegPath) { Priority = FFmpegCommandBuilder.RecordingPriority(codec) };
+
     public FFmpegService(string? ffmpegPath = null)
     {
         FFmpegPath = ffmpegPath ?? ResolveFFmpegPath();
@@ -196,9 +203,23 @@ public sealed class FFmpegService : IDisposable
 
         if (!_process.Start())
             throw new InvalidOperationException("Failed to start ffmpeg.");
+        ApplyPriority(_process);
 
         _readerCts = new CancellationTokenSource();
         _stdErrPump = Task.Run(() => PumpStdErr(_process, _readerCts.Token));
+    }
+
+    // Best effort: a recording at Normal priority is worth more than none.
+    private void ApplyPriority(Process process)
+    {
+        if (Priority is not { } priority) return;
+        try { process.PriorityClass = priority; }
+        catch (Exception ex)
+        {
+            bool ended = true;
+            try { ended = process.HasExited; } catch { }
+            if (!ended) Logger.Warn($"Could not set the priority of ffmpeg to {priority}, it runs on as it is: {ex.Message}");
+        }
     }
 
     /// <summary>

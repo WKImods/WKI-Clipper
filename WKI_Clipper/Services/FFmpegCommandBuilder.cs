@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Threading;
@@ -189,7 +190,7 @@ public static class FFmpegCommandBuilder
         bool isAmf   = codec.Contains("amf");
         bool isNvenc = codec.Contains("nvenc");
         bool isQsv   = codec.Contains("qsv");
-        bool isHwAccel = isAmf || isNvenc || isQsv;
+        bool isHwAccel = IsHardwareEncoder(codec);
 
         // Build the video filter chain. ddagrab → hwdownload → optional scale+pad
         // (preserves aspect ratio: scales to fit then letterboxes / pillarboxes
@@ -277,6 +278,18 @@ public static class FFmpegCommandBuilder
 
         return sb.ToString();
     }
+
+    private static bool IsHardwareEncoder(string codec)
+        => codec.Contains("amf") || codec.Contains("nvenc") || codec.Contains("qsv");
+
+    /// <summary>
+    /// Process priority of a recording ffmpeg; null = leave it at Normal. Next to a game that keeps every core busy, a
+    /// recording at Normal priority got 15 of 60 pictures per second through its few milliseconds of work each. With a
+    /// hardware encoder that work is small (copy, scale, mux), so it may go first. libx264/libx265 use every core they get:
+    /// raised, they would take them from the game.
+    /// </summary>
+    internal static ProcessPriorityClass? RecordingPriority(string codec)
+        => IsHardwareEncoder(codec) ? ProcessPriorityClass.AboveNormal : null;
 
     // -map 0 copies ALL streams (video + every audio track). Without it the concat
     // demuxer keeps only one audio stream per output, which would silently drop the
