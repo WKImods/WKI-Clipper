@@ -69,7 +69,8 @@ public partial class VideoSettingsView : UserControl
         }
         if (VideoRows.Children.Count > 0)
         {
-            _refreshBufferHint?.Invoke();
+            // The captured monitor may have changed meanwhile; this refreshes the buffer hint as well.
+            if (host0 is not null) UpdateBitrateHint(host0);
             return;
         }
         var host = App.Host;
