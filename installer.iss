@@ -4,7 +4,7 @@
 
 #define AppName      "WKI Clipper"
 #ifndef AppVersion
-  #define AppVersion "0.21.0"
+  #define AppVersion "0.21.1"
 #endif
 #ifndef PublishDir
   #define PublishDir "publish"
