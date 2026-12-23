@@ -630,7 +630,7 @@ public sealed class AudioPipeService : IDisposable
         if (sp.WaveFormat.Channels == 1) sp = new MonoToStereoSampleProvider(sp);
         else if (sp.WaveFormat.Channels > 2) sp = new SurroundStereoProvider(sp, channelMask);
         if (sp.WaveFormat.SampleRate != TargetSampleRate)
-            sp = new WdlResamplingSampleProvider(sp, TargetSampleRate);
+            sp = new BufferedResampler(sp, source);
         return sp;
     }
 
@@ -670,6 +670,27 @@ public sealed class AudioPipeService : IDisposable
     {
         Stop();
         _cts?.Dispose();
+    }
+}
+
+/// <summary>
+/// Resamples only as much as the buffer can feed. Asked for more, the resampler makes up for the missing input with zeros and loses
+/// its place: a crackle whenever the writer has read the buffer empty, which it does after every packet.
+/// </summary>
+internal sealed class BufferedResampler(ISampleProvider source, BufferedWaveProvider buffer) : ISampleProvider
+{
+    /// <summary>What the resampler reads ahead of the frames it delivers, at any rate.</summary>
+    internal const int ReadAheadFrames = 4;
+
+    private readonly WdlResamplingSampleProvider _resampler = new(source, AudioPipeService.TargetSampleRate);
+
+    public WaveFormat WaveFormat => _resampler.WaveFormat;
+
+    public int Read(float[] samples, int offset, int count)
+    {
+        long available = buffer.BufferedBytes / buffer.WaveFormat.BlockAlign - ReadAheadFrames;
+        long frames = Math.Min(count / 2, available * AudioPipeService.TargetSampleRate / buffer.WaveFormat.SampleRate);
+        return frames > 0 ? _resampler.Read(samples, offset, (int)frames * 2) : 0;
     }
 }
 
