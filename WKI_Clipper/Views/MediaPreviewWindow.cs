@@ -27,6 +27,7 @@ internal sealed class MediaPreviewWindow : Window
         LoadedBehavior = MediaState.Manual, UnloadedBehavior = MediaState.Manual, Stretch = Stretch.Uniform,
         ScrubbingEnabled = true, Volume = 0.8, Visibility = Visibility.Collapsed
     };
+    private readonly CroppedVideo _picture;
     private readonly Image _still = new() { Stretch = Stretch.Uniform };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
     private readonly TextBlock _details = new();
@@ -108,7 +109,7 @@ internal sealed class MediaPreviewWindow : Window
 
         var canvas = new Grid { Background = Brushes.Black, ClipToBounds = true };
         canvas.Children.Add(_still);
-        canvas.Children.Add(_video);
+        canvas.Children.Add(_picture = new CroppedVideo(_video));
         layout.Children.Add(canvas);
         Content = layout;
 
@@ -169,7 +170,8 @@ internal sealed class MediaPreviewWindow : Window
         var token = _lifetime.Token;
         try
         {
-            bool exists = await Task.Run(() => File.Exists(_entry.FilePath), token);
+            var (exists, index) = await Task.Run(() => (File.Exists(_entry.FilePath),
+                _entry.IsImage ? null : Mp4Index.TryRead(_entry.FilePath)), token);
             if (_closed) return;
             if (!exists)
             {
@@ -179,6 +181,7 @@ internal sealed class MediaPreviewWindow : Window
 
             if (!_entry.IsImage)
             {
+                if (index is not null) _picture.FileSize = new Size(index.Width, index.Height);
                 _video.Visibility = Visibility.Visible;
                 _video.Source = new Uri(_entry.FilePath, UriKind.Absolute);
                 _openTimer.Start();

@@ -75,6 +75,7 @@ public sealed class ClipEditorWindow : Window
         Volume = 0.8,
         Focusable = false
     };
+    private readonly CroppedVideo _picture;
     private readonly Image _still = new() { Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
     private readonly TextBlock _overlay = new()
     {
@@ -156,6 +157,7 @@ public sealed class ClipEditorWindow : Window
         SetResourceReference(BackgroundProperty, "BgBrush");   // palette brushes: a reference, so a theme switch recolours the open editor
         Foreground = Res("TextBrush");
 
+        _picture = new CroppedVideo(_media);
         BuildUi();
         WireEvents();
         ApplyTexts();
@@ -177,7 +179,7 @@ public sealed class ClipEditorWindow : Window
 
         // 1. preview
         var preview = new Grid { Background = Brushes.Black };
-        preview.Children.Add(_media);
+        preview.Children.Add(_picture);
         preview.Children.Add(_still);
         preview.Children.Add(_overlay);
         Grid.SetRow(preview, 0);
@@ -466,6 +468,7 @@ public sealed class ClipEditorWindow : Window
         }
 
         _index = index;
+        _picture.FileSize = new Size(index.Width, index.Height);
         _tl = new ClipTimeline(index);
         _origin = index.PreviewSeconds[0];
         _in = 0;
