@@ -172,15 +172,24 @@ public partial class App : Application
                 // A second press that was only refused (busy) does not end the running save - its toast stays.
                 if (ClipSavePolicy.ClosesProgressToast(failure)) ToastService.Close(ClipToastKey);
             };
+            // A part after a mode switch opens its audio anew: said again only when something else is missing now.
+            string? recordingAudioWarning = null;
+            void ShowRecordingAudioWarning()
+            {
+                var warning = Host.ManualRecording.AudioWarning;
+                if (warning is not null && warning != recordingAudioWarning)
+                    ToastService.Show(Views.ToastKind.Warning, L.T("Audioquelle nicht verfügbar", "Audio source unavailable"),
+                        warning, durationSeconds: 7);
+                recordingAudioWarning = warning;
+            }
             Host.ManualRecording.RecordingStarted += (_, path) =>
             {
                 Host.Sounds.Play(SoundCue.RecordingStarted);
                 TrayHost.UpdateState(TrayState.Recording, System.IO.Path.GetFileNameWithoutExtension(path));
                 ToastService.Show(Views.ToastKind.Recording, L.T("Aufnahme gestartet", "Recording started"),
                     System.IO.Path.GetFileName(path), durationSeconds: 2.5);
-                if (Host.ManualRecording.AudioWarning is { } audioWarning)
-                    ToastService.Show(Views.ToastKind.Warning, L.T("Audioquelle nicht verfügbar", "Audio source unavailable"),
-                        audioWarning, durationSeconds: 7);
+                recordingAudioWarning = null;
+                ShowRecordingAudioWarning();
                 ShowRecIndicator();
             };
             Host.ManualRecording.RecordingStopped += (_, result) =>
@@ -206,6 +215,7 @@ public partial class App : Application
                     part.Message + "\n" + L.T($"Gespeichert: {System.IO.Path.GetFileName(part.KeptPath)}",
                                               $"Saved: {System.IO.Path.GetFileName(part.KeptPath)}"),
                     part.KeptPath, durationSeconds: 5.0);
+                ShowRecordingAudioWarning();
             };
             Host.Screenshots.ScreenshotSaved += (_, path) =>
             {
