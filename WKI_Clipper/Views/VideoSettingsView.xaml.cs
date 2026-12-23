@@ -394,8 +394,8 @@ public partial class VideoSettingsView : UserControl
         };
         BufferRows.Children.Add(LabeledRow(L.T("Zwischenspeicher", "Buffer storage"), storageBox, new TextBlock
         {
-            Text = L.T("Automatisch wählt den Speicher passend zum Rückblick. Nur Arbeitsspeicher: schreibt keine Dateien auf die Platte; passt die Länge nicht hinein, wird der Rückblick gekürzt. Nur Festplatte: für lange Rückblicke bis 30 Minuten; alte Segmente werden laufend aus dem versteckten Buffer-Ordner entfernt. Wechseln startet den Rückblick neu.",
-                       "Automatic picks the storage that suits the lookback. Memory only writes no files to disk; if the length does not fit, the lookback is shortened. Disk only is for long lookbacks of up to 30 minutes; old segments are continuously removed from the hidden buffer folder. Switching starts the lookback over."),
+            Text = L.T("Automatisch wählt den Speicher passend zum Rückblick. Nur Arbeitsspeicher: schreibt keine Dateien auf die Platte; passt die Länge nicht hinein, wird der Rückblick gekürzt. AV1 nutzt immer die Festplatte. Nur Festplatte: für lange Rückblicke bis 30 Minuten; alte Segmente werden laufend aus dem versteckten Buffer-Ordner entfernt. Wechseln startet den Rückblick neu.",
+                       "Automatic picks the storage that suits the lookback. Memory only writes no files to disk; if the length does not fit, the lookback is shortened. AV1 always uses the disk. Disk only is for long lookbacks of up to 30 minutes; old segments are continuously removed from the hidden buffer folder. Switching starts the lookback over."),
             Style = (Style)FindResource("MutedStyle"),
             Margin = new Thickness(0, 4, 0, 0),
             TextWrapping = TextWrapping.Wrap
