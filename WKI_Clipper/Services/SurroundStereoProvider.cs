@@ -28,10 +28,9 @@ internal sealed class SurroundStereoProvider : ISampleProvider
                 _ => Enumerable.Range(0, channels).ToArray()
             };
         }
+        // Not scaled down to what all speakers at full scale would need: most sound only plays on the front pair and came out 8 to 11 dB
+        // quieter than on a stereo device. A sum that is too loud for once is limited in Read.
         _weights = speakers.Select(Weight).ToArray();
-        float gain = Math.Max(1f, Math.Max(_weights.Sum(w => w.Left), _weights.Sum(w => w.Right)));
-        for (int i = 0; i < channels; i++)
-            _weights[i] = (_weights[i].Left / gain, _weights[i].Right / gain);
     }
 
     // WAVEFORMATEXTENSIBLE speaker bit indices, in interleaved channel order.

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,6 +26,7 @@ public sealed class AudioPipeService : IDisposable
 {
     public const int TargetSampleRate = 48000;
     public const int TargetChannels = 2;
+    private const int SourceBufferSeconds = 5;
 
     public string FFmpegInputArgs =>
         $"-f s16le -ar {TargetSampleRate} -ac {TargetChannels} -i \"\\\\.\\pipe\\{_pipeName}\"";
@@ -35,10 +37,19 @@ public sealed class AudioPipeService : IDisposable
     public event Action<string>? SourceFailed;
     public string? LastError { get; private set; }
 
+    /// <summary>Test seam: stands in for the WASAPI capture of the microphone (true) or the system sound (false).</summary>
+    internal Func<bool, IWaveIn>? CaptureFactory { get; init; }
+
+    /// <summary>
+    /// The writer measures time by the timestamps of this clock, never by the time of day: Windows sets that one while we run, and
+    /// ffmpeg's screen capture does not follow it.
+    /// </summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     private readonly string _pipeName;
     private NamedPipeServerStream? _server;
     private IWaveIn? _sysCapture;
-    private WasapiCapture? _micCapture;
+    private IWaveIn? _micCapture;
     private BufferedWaveProvider? _sysBuf;
     private BufferedWaveProvider? _micBuf;
     private CancellationTokenSource? _cts;
@@ -49,16 +60,15 @@ public sealed class AudioPipeService : IDisposable
     private long _sysBytesIn;
     private long _micBytesIn;
     private long _bytesPumped;
-    /// <summary>Frames of wall-clock-paced silence injected while the sources were idle.</summary>
-    private long _silenceFrames;
 
-    private DateTime _lastStatsLog = DateTime.UtcNow;
+    private long _lastStatsLog;
     private readonly string? _micDeviceName;
     private readonly string? _sysDeviceName;
     private readonly float _micVolume;
     private readonly float _sysVolume;
     private readonly SystemAudioMode _sysMode;
     private readonly int? _gamePid;
+    private readonly bool _reportsClockJumps;
 
     /// <param name="sysMode">
     /// How to capture system audio, decided by the caller via
@@ -82,6 +92,7 @@ public sealed class AudioPipeService : IDisposable
         _micVolume = (float)Math.Clamp(settings.Audio.MicVolume, 0.0, 8.0);
         _sysVolume = (float)Math.Clamp(settings.Audio.SystemVolume, 0.0, 8.0);
         _gamePid = gamePid;
+        _reportsClockJumps = mask != AudioSourceMask.MicOnly;   // of two separate pipes one is enough
         _pipeName = "WKI_Clipper_Audio_" + Guid.NewGuid().ToString("N").Substring(0, 8);
     }
 
@@ -152,19 +163,20 @@ public sealed class AudioPipeService : IDisposable
         {
             try
             {
-                var micDev = FindCapture(enumerator, _micDeviceName)
-                            ?? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
-                // Match the sys capture cadence — NAudio default is 100 ms
-                // event period for WasapiCapture, which together with the
-                // ~10 ms loopback period creates a stuttering Math.Max
-                // pattern in the writer. 20 ms matches the sys side.
-                _micCapture = new WasapiCapture(micDev, useEventSync: true, audioBufferMillisecondsLength: 20);
-                _micBuf = new BufferedWaveProvider(_micCapture.WaveFormat)
+                string micName = "test source";
+                if (CaptureFactory is not null) _micCapture = CaptureFactory(true);
+                else
                 {
-                    BufferLength = 1 << 21,
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = false
-                };
+                    var micDev = FindCapture(enumerator, _micDeviceName)
+                                ?? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                    // Match the sys capture cadence — NAudio default is 100 ms
+                    // event period for WasapiCapture, which together with the
+                    // ~10 ms loopback period creates a stuttering Math.Max
+                    // pattern in the writer. 20 ms matches the sys side.
+                    _micCapture = new WasapiCapture(micDev, useEventSync: true, audioBufferMillisecondsLength: 20);
+                    micName = micDev.FriendlyName;
+                }
+                _micBuf = CreateSourceBuffer(_micCapture.WaveFormat);
                 _micCapture.DataAvailable += (_, e) =>
                 {
                     if (e.BytesRecorded > 0)
@@ -178,7 +190,7 @@ public sealed class AudioPipeService : IDisposable
                 MicActive = true;
                 _micCapture.RecordingStopped += (sender, args) => CaptureStopped(sender, args, true);
                 _micCapture.StartRecording();
-                Logger.Info($"Audio mic capture started: {micDev.FriendlyName} | {_micCapture.WaveFormat} | vol={_micVolume:F2}");
+                Logger.Info($"Audio mic capture started: {micName} | {_micCapture.WaveFormat} | vol={_micVolume:F2}");
             }
             catch (Exception ex)
             {
@@ -200,6 +212,7 @@ public sealed class AudioPipeService : IDisposable
         }
 
         IsRunning = true;
+        _lastStatsLog = Clock.GetTimestamp();
         _connectTask = Task.Run(() => RunWriterAsync(ct), ct);
         return true;
     }
@@ -234,11 +247,13 @@ public sealed class AudioPipeService : IDisposable
             var micFloatBuf = new float[TICK_SAMPLES];
             var byteBuf = new byte[TICK_SAMPLES * 2];
 
-            var lastTrimCheck = DateTime.UtcNow;
+            long lastTrimCheck = Clock.GetTimestamp();
+            var clockJumps = new ClockJumpWatch(Clock);
+            var report = new AudioPipeReport();
 
-            // Wall-clock anchor for the silence pacing below: how much audio the
+            // Real-time anchor for the silence pacing below: how much audio the
             // stream SHOULD contain by now vs. how much we actually wrote.
-            var streamStart = DateTime.UtcNow;
+            long streamStart = Clock.GetTimestamp();
             long framesWritten = 0;
 
             while (!ct.IsCancellationRequested && _server.IsConnected)
@@ -251,31 +266,32 @@ public sealed class AudioPipeService : IDisposable
                 // gets trimmed promptly. Runs at the TOP of the loop so it still
                 // happens while the sources are idle (the silence path below
                 // continues, and a buffer must not be able to grow unwatched).
-                if ((DateTime.UtcNow - lastTrimCheck).TotalSeconds >= 0.5)
+                if (Clock.GetElapsedTime(lastTrimCheck).TotalSeconds >= 0.5)
                 {
-                    lastTrimCheck = DateTime.UtcNow;
+                    lastTrimCheck = Clock.GetTimestamp();
+                    if (clockJumps.Check() is { } jump && _reportsClockJumps)
+                        Logger.Info($"The system clock was set {(jump > TimeSpan.Zero ? "forward" : "back")} by {Math.Abs(jump.TotalMilliseconds):F0} ms - the audio keeps its own time");
                     BufferedWaveProvider? sb, mb;
-                    lock (_srcLock) { sb = _sysBuf; mb = _micBuf; }
-                    TrimIfStale(sb, "sys");
-                    TrimIfStale(mb, "mic");
+                    long restFrames;
+                    lock (_srcLock)
+                    {
+                        sb = _sysBuf;
+                        mb = _micBuf;
+                        restFrames = (_sysProvider as SwappedSourceProvider)?.RestFrames ?? 0;
+                    }
+                    long owedFrames = AudioPacing.DeficitFrames(
+                        Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
+                    TrimIfStale(sb, "sys", owedFrames - restFrames, report);   // the rest of a swapped source pays its part of the debt
+                    TrimIfStale(mb, "mic", owedFrames, report);
                 }
 
-                // Stats every 5 s — also at the top, so throughput keeps being
-                // reported (and the silence counter stays visible) while idle.
-                if ((DateTime.UtcNow - _lastStatsLog).TotalSeconds >= 5)
+                // Also at the top, so it keeps being reported while idle.
+                var sinceStats = Clock.GetElapsedTime(_lastStatsLog);
+                if (sinceStats >= AudioPipeReport.Interval)
                 {
-                    var elapsed = (DateTime.UtcNow - _lastStatsLog).TotalSeconds;
-                    _lastStatsLog = DateTime.UtcNow;
-                    long sysIn = Interlocked.Exchange(ref _sysBytesIn, 0);
-                    long micIn = Interlocked.Exchange(ref _micBytesIn, 0);
-                    long out_ = Interlocked.Exchange(ref _bytesPumped, 0);
-                    long silence = Interlocked.Exchange(ref _silenceFrames, 0);
-                    // "silence" > 0 means the render device was idle (nothing playing)
-                    // and we kept the stream alive ourselves — expected, not an error.
-                    string silencePart = silence > 0
-                        ? $"  ·  silence {silence * 1000.0 / TargetSampleRate / elapsed:F0} ms/s"
-                        : "";
-                    Logger.Info($"Audio throughput  ·  sys {sysIn / 1024 / elapsed:F1} KB/s  ·  mic {micIn / 1024 / elapsed:F1} KB/s  ·  out {out_ / 1024 / elapsed:F1} KB/s{silencePart}");
+                    _lastStatsLog = Clock.GetTimestamp();
+                    Logger.Info(report.Line(sinceStats, Interlocked.Exchange(ref _sysBytesIn, 0),
+                        Interlocked.Exchange(ref _micBytesIn, 0), Interlocked.Exchange(ref _bytesPumped, 0)));
                 }
 
                 ISampleProvider? sysP, micP;
@@ -297,7 +313,8 @@ public sealed class AudioPipeService : IDisposable
                 // to bound the mic when it has to carry a tick alone and to pace the
                 // silence fallback below.
                 long deficitFrames = AudioPacing.DeficitFrames(
-                    DateTime.UtcNow - streamStart, framesWritten, TargetSampleRate);
+                    Clock.GetElapsedTime(streamStart), framesWritten, TargetSampleRate);
+                report.Behind(deficitFrames);
 
                 if (micP != null)
                 {
@@ -348,7 +365,7 @@ public sealed class AudioPipeService : IDisposable
                         await _server.WriteAsync(byteBuf.AsMemory(0, silenceBytes), ct).ConfigureAwait(false);
                         framesWritten += silenceFrames;
                         Interlocked.Add(ref _bytesPumped, silenceBytes);
-                        Interlocked.Add(ref _silenceFrames, silenceFrames);
+                        report.Silence(silenceFrames);
                     }
                     else
                     {
@@ -395,25 +412,20 @@ public sealed class AudioPipeService : IDisposable
     /// <summary>A write failed because the reader (ffmpeg) closed the pipe ("Pipe is broken" and friends are IOExceptions).</summary>
     internal static bool IsReaderGone(Exception ex) => ex is IOException;
 
-    private static void TrimIfStale(BufferedWaveProvider? buf, string tag)
+    internal static void TrimIfStale(BufferedWaveProvider? buf, string tag, long owedFrames, AudioPipeReport report)
     {
         if (buf is null) return;
+        var fmt = buf.WaveFormat;
         var ms = buf.BufferedDuration.TotalMilliseconds;
-        // With both captures on 20 ms event-sync, the buffer should
-        // hover around 20–40 ms in steady state. We only trim when it
-        // really drifts (> 150 ms) — trimming earlier eats fresh
-        // samples and itself becomes audible as stutter.
-        if (ms > 150)
-        {
-            var fmt = buf.WaveFormat;
-            int bytesPerMs = fmt.AverageBytesPerSecond / 1000;
-            int dropBytes = (int)((ms - 80) * bytesPerMs); // keep ~80 ms
-            // BufferedWaveProvider has no "drop oldest" — fake it by reading
-            // and discarding.
-            var trash = new byte[dropBytes];
-            buf.Read(trash, 0, dropBytes);
-            Logger.Warn($"Audio drift trimmed: {tag} buffer was {ms:F0}ms, dropped {dropBytes / bytesPerMs}ms");
-        }
+        long staleFrames = AudioPacing.StaleFrames(buf.BufferedBytes / fmt.BlockAlign, owedFrames, fmt.SampleRate);
+        if (staleFrames <= 0) return;
+
+        // Whole frames only: a cut inside a frame shifts every following byte, the floats turn into noise and NaN, and the
+        // resampler keeps the NaN - the track is silent from then on.
+        // BufferedWaveProvider has no "drop oldest" — fake it by reading and discarding.
+        var trash = new byte[staleFrames * fmt.BlockAlign];
+        buf.Read(trash, 0, trash.Length);
+        if (report.Trimmed(tag, ms, staleFrames * 1000 / fmt.SampleRate) is { } line) Logger.Warn(line);
     }
 
     private ISampleProvider? _sysProvider;
@@ -464,7 +476,8 @@ public sealed class AudioPipeService : IDisposable
         try
         {
             IWaveIn cap;
-            if (mode == SystemAudioMode.Process && pid.HasValue)
+            if (CaptureFactory is not null) cap = CaptureFactory(false);
+            else if (mode == SystemAudioMode.Process && pid.HasValue)
             {
                 cap = new ProcessLoopbackCapture((uint)pid.Value);
                 Logger.Info($"AudioPipe: using ProcessLoopbackCapture for PID {pid.Value}");
@@ -478,12 +491,7 @@ public sealed class AudioPipeService : IDisposable
                 Logger.Info($"AudioPipe: system loopback on {sysDev.FriendlyName} | {cap.WaveFormat} | vol={_sysVolume:F2}");
             }
 
-            var buf = new BufferedWaveProvider(cap.WaveFormat)
-            {
-                BufferLength = 1 << 21,
-                DiscardOnBufferOverflow = true,
-                ReadFully = false
-            };
+            var buf = CreateSourceBuffer(cap.WaveFormat);
             cap.DataAvailable += (_, e) =>
             {
                 if (e.BytesRecorded > 0)
@@ -547,7 +555,10 @@ public sealed class AudioPipeService : IDisposable
         {
             _sysCapture = c.capture;
             _sysBuf = c.buf;
-            _sysProvider = BuildSysProviderFor(c.buf);
+            var provider = BuildSysProviderFor(c.buf);
+            _sysProvider = oldProvider is null || oldBuffer is null
+                ? provider
+                : new SwappedSourceProvider((oldProvider, oldBuffer), provider);
             SystemActive = true;
             try { c.capture.StartRecording(); }
             catch (Exception ex)
@@ -589,6 +600,17 @@ public sealed class AudioPipeService : IDisposable
         }
         SourceFailed?.Invoke(LastError);
     }
+
+    /// <summary>
+    /// Keeps the sound of a source while ffmpeg takes none. A stall longer than the buffer loses the sound on top of it; silence
+    /// takes its place in the stream and what follows is back in time.
+    /// </summary>
+    internal static BufferedWaveProvider CreateSourceBuffer(WaveFormat format) => new(format)
+    {
+        BufferLength = SourceBufferSeconds * format.SampleRate * format.BlockAlign,   // whole frames: a cut one moves the channels
+        DiscardOnBufferOverflow = true,
+        ReadFully = false
+    };
 
     internal static ISampleProvider ToTargetFormat(BufferedWaveProvider source)
     {
@@ -648,5 +670,46 @@ public sealed class AudioPipeService : IDisposable
     {
         Stop();
         _cts?.Dispose();
+    }
+}
+
+/// <summary>
+/// The system source after a swap. What the previous source had delivered and the stream has not taken yet comes first, then the new
+/// source - within the same read, because the microphone reads in step with it and a short tick would leave a gap.
+/// </summary>
+internal sealed class SwappedSourceProvider : ISampleProvider
+{
+    private readonly ISampleProvider _current;
+    // Replaced, never changed: the next swap reads it while the writer drains it. Shrinks with every rest that is through, so
+    // neither the buffers nor a chain of swaps stay alive.
+    private volatile (ISampleProvider Provider, BufferedWaveProvider Buffer)[] _rests;
+
+    public SwappedSourceProvider((ISampleProvider Provider, BufferedWaveProvider Buffer) previous, ISampleProvider current)
+    {
+        _current = current;
+        var rests = previous.Provider is SwappedSourceProvider swapped
+            ? swapped._rests.Append((swapped._current, previous.Buffer))
+            : [previous];
+        _rests = rests.Where(rest => rest.Buffer.BufferedBytes > 0).ToArray();
+    }
+
+    public WaveFormat WaveFormat => _current.WaveFormat;
+
+    public int RestCount => _rests.Length;
+
+    /// <summary>What is left of the previous sources, in frames of the stream.</summary>
+    public long RestFrames => _rests.Sum(rest => (long)rest.Buffer.BufferedBytes / rest.Buffer.WaveFormat.BlockAlign
+        * AudioPipeService.TargetSampleRate / rest.Buffer.WaveFormat.SampleRate);
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        int read = 0;
+        while (read < count && _rests.Length > 0)
+        {
+            int got = _rests[0].Provider.Read(buffer, offset + read, count - read);
+            if (got == 0) _rests = _rests[1..];
+            read += got;
+        }
+        return read < count ? read + _current.Read(buffer, offset + read, count - read) : read;
     }
 }
